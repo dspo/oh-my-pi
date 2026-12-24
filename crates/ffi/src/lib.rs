@@ -16,12 +16,14 @@ use std::{
 	any::Any,
 	ffi::{CStr, CString, c_char},
 	future::Future,
+	io::Write as _,
 	mem,
 	panic::{AssertUnwindSafe, catch_unwind},
+	path::Path,
 	ptr,
 	sync::{
 		Arc, OnceLock,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -32,10 +34,10 @@ use tokio::sync::Notify;
 mod ast_tools;
 #[cfg(feature = "ast")]
 pub use ast_tools::*;
-#[cfg(feature = "edit")]
-mod edit_tools;
-#[cfg(feature = "edit")]
-pub use edit_tools::*;
+#[cfg(feature = "hashline")]
+mod hashline_tools;
+#[cfg(feature = "hashline")]
+pub use hashline_tools::*;
 #[cfg(any(feature = "read", feature = "write"))]
 mod fs_tools;
 #[cfg(any(feature = "read", feature = "write"))]
@@ -91,6 +93,23 @@ pub struct OmpEnvVar {
 /// Cancellation flag shared with a running operation.
 pub struct OmpCancel {
 	state: Arc<CancelState>,
+}
+
+/// Owned list of UTF-8 strings.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpStringList {
+	pub items: *mut *mut c_char,
+	pub len:   usize,
+}
+
+/// Owned list of unsigned 32-bit integers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpU32List {
+	pub items: *mut u32,
+	pub len:   usize,
+	pub found: u8,
 }
 
 struct CancelState {
@@ -308,11 +327,143 @@ fn write_zeroed<T>(out: *mut T) -> Result<(), FfiError> {
 	Ok(())
 }
 
+fn string_list_from_vec(values: Vec<String>) -> OmpStringList {
+	let converted = values.iter().map(|value| to_c_string(value)).collect();
+	let (items, len) = vec_into_raw(converted);
+	OmpStringList { items, len }
+}
+
+fn free_string_list(list: &mut OmpStringList) {
+	if !list.items.is_null() && list.len > 0 {
+		let items = unsafe { &mut *ptr::slice_from_raw_parts_mut(list.items, list.len) };
+		for item in items {
+			free_c_string(*item);
+		}
+		free_boxed_slice(list.items, list.len);
+	}
+	list.items = ptr::null_mut();
+	list.len = 0;
+}
+
+fn u32_list_from_vec(values: Vec<u32>) -> OmpU32List {
+	let (items, len) = vec_into_raw(values);
+	OmpU32List { items, len, found: 1 }
+}
+
+fn free_u32_list(list: &mut OmpU32List) {
+	free_boxed_slice(list.items, list.len);
+	list.items = ptr::null_mut();
+	list.len = 0;
+	list.found = 0;
+}
+
+/// Release a string returned by an `omp_*` helper.
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_string_free(value: *mut c_char) {
+	free_c_string(value);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_string_list_free(list: *mut OmpStringList) {
+	if list.is_null() {
+		return;
+	}
+	let list = unsafe { &mut *list };
+	free_string_list(list);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_u32_list_free(list: *mut OmpU32List) {
+	if list.is_null() {
+		return;
+	}
+	let list = unsafe { &mut *list };
+	free_u32_list(list);
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically replace `target` via a sibling temp file, preserving existing
+/// permissions. Returns whether `target` was newly created.
+fn atomic_write_file(
+	target: &Path,
+	contents: &[u8],
+	create_parents: bool,
+) -> std::io::Result<bool> {
+	if create_parents
+		&& let Some(parent) = target.parent()
+		&& !parent.as_os_str().is_empty()
+	{
+		std::fs::create_dir_all(parent)?;
+	}
+	let existed = target.exists();
+	let parent = target
+		.parent()
+		.filter(|parent| !parent.as_os_str().is_empty())
+		.unwrap_or_else(|| Path::new("."));
+	let name = target
+		.file_name()
+		.map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
+	let mut temp = None;
+	for _ in 0..8 {
+		let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+		let pid = std::process::id();
+		let candidate = parent.join(format!(".{name}.omp-ffi-{pid}-{unique}.tmp"));
+		match std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&candidate)
+		{
+			Ok(file) => {
+				temp = Some((candidate, file));
+				break;
+			},
+			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+			Err(error) => return Err(error),
+		}
+	}
+	let Some((temp_path, mut file)) = temp else {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::AlreadyExists,
+			"could not allocate a temporary file",
+		));
+	};
+	let write_result = (|| -> std::io::Result<()> {
+		file.write_all(contents)?;
+		file.sync_all()?;
+		Ok(())
+	})();
+	drop(file);
+	let result = if let Err(error) = write_result {
+		Err(error)
+	} else {
+		(|| -> std::io::Result<()> {
+			if let Ok(metadata) = std::fs::metadata(target) {
+				let _ = std::fs::set_permissions(&temp_path, metadata.permissions());
+			}
+			if let Err(error) = std::fs::rename(&temp_path, target) {
+				// Windows rename does not replace an existing destination.
+				if existed && error.kind() == std::io::ErrorKind::AlreadyExists {
+					std::fs::remove_file(target)?;
+					std::fs::rename(&temp_path, target)?;
+				} else {
+					return Err(error);
+				}
+			}
+			Ok(())
+		})()
+	};
+	if result.is_err() {
+		let _ = std::fs::remove_file(&temp_path);
+	}
+	result.map(|()| !existed)
+}
+
 // ---------------------------------------------------------------------------
 // Version
 // ---------------------------------------------------------------------------
 
-static ABI_VERSION_BYTES: &[u8] = concat!("0.3.1", "\0").as_bytes();
+static ABI_VERSION_BYTES: &[u8] = concat!("0.4.0", "\0").as_bytes();
 static UPSTREAM_VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]

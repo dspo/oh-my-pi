@@ -17,14 +17,14 @@ crate-type = ["staticlib"]
 workspace = true
 
 [features]
-default = ["grep", "glob", "read", "write", "edit", "ast", "shell"]
-core = ["grep", "glob", "read", "write", "edit"]
+default = ["grep", "glob", "read", "write", "hashline", "ast", "shell"]
+core = ["grep", "glob", "read", "write", "hashline"]
 grep = ["dep:omp-xfs", "dep:omp-vfs"]
 glob = ["dep:omp-xfs", "dep:omp-vfs"]
-read = ["dep:omp-vfs"]
-write = ["dep:omp-vfs"]
-edit = ["dep:omp-edit", "dep:async-trait", "dep:serde_json"]
-ast = ["dep:omp-ast", "dep:omp-vfs"]
+hashline = ["dep:omp-edit", "dep:async-trait", "dep:omp-xfs"]
+read = ["dep:omp-vfs", "hashline"]
+write = ["dep:omp-vfs", "hashline"]
+ast = ["dep:omp-ast", "dep:omp-vfs", "dep:tokio-util"]
 shell = ["dep:omp-shell", "dep:anyhow", "dep:flume", "dep:omp-vfs"]
 
 [dependencies]
@@ -36,5 +36,5 @@ omp-edit = { workspace = true, optional = true }
 omp-shell = { workspace = true, optional = true }
 omp-vfs = { workspace = true, optional = true }
 omp-xfs = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 tokio.workspace = true
+tokio-util = { workspace = true, optional = true }

@@ -612,3 +612,166 @@ pub extern "C" fn omp_ast_edit(
 		Ok(())
 	})
 }
+
+/// Options for the in-memory `omp_ast_match` search.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpAstMatchOptions {
+	pub source:       *const c_char,
+	pub lang:         *const c_char,
+	pub patterns:     *const *const c_char,
+	pub patterns_len: usize,
+	pub selector:     *const c_char,
+	pub strictness:   u32,
+	pub limit:        u32,
+	pub offset:       u32,
+	pub include_meta: u8,
+	pub timeout_ms:   u32,
+}
+
+/// Result of `omp_ast_match`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpAstMatchResult {
+	pub matches:          *mut OmpAstMatch,
+	pub matches_len:      usize,
+	pub total_matches:    u64,
+	pub limit_reached:    u8,
+	pub parse_errors:     *mut *mut c_char,
+	pub parse_errors_len: usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_ast_match_options_init(options: *mut OmpAstMatchOptions) {
+	if options.is_null() {
+		return;
+	}
+	unsafe { ptr::write(options, mem::zeroed()) };
+	let options = unsafe { &mut *options };
+	options.strictness = 1;
+	options.limit = 50;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_ast_match_result_free(result: *mut OmpAstMatchResult) {
+	if result.is_null() {
+		return;
+	}
+	let result = unsafe { &mut *result };
+	if !result.matches.is_null() && result.matches_len > 0 {
+		let matches =
+			unsafe { &mut *ptr::slice_from_raw_parts_mut(result.matches, result.matches_len) };
+		for matched in matches {
+			free_c_string(matched.path);
+			free_c_string(matched.text);
+			free_ast_meta(matched.meta, matched.meta_len);
+		}
+		free_boxed_slice(result.matches, result.matches_len);
+	}
+	free_raw_strings(result.parse_errors, result.parse_errors_len);
+	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_ast_match_source(
+	options: *const OmpAstMatchOptions,
+	cancel: *const OmpCancel,
+	result: *mut OmpAstMatchResult,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if options.is_null() {
+			return Err(invalid("options is null"));
+		}
+		let options = unsafe { &*options };
+		let source = parse_required_cstr(options.source, "source")?;
+		let lang = parse_required_cstr(options.lang, "lang")?;
+		let patterns = normalize_patterns(parse_string_array(
+			options.patterns,
+			options.patterns_len,
+			"patterns",
+		)?)?;
+		let selector = parse_optional_cstr(options.selector, "selector")?
+			.map(|value| value.trim().to_owned())
+			.filter(|value| !value.is_empty());
+		let strictness = parse_strictness(options.strictness)?;
+		let limit = usize::try_from(if options.limit == 0 {
+			50
+		} else {
+			options.limit
+		})
+		.unwrap_or(50);
+		let offset = usize::try_from(options.offset).unwrap_or(usize::MAX);
+		let include_meta = options.include_meta != 0;
+		let language = ops::resolve_supported_lang(&lang)
+			.map_err(|err| FfiError::new(OMP_ERR_OTHER, err.to_string()))?;
+		let timeout_ms = options.timeout_ms;
+		let cancel = cancel_state(cancel);
+		let found = runtime().block_on(async move {
+			let token = tokio_util::sync::CancellationToken::new();
+			let watcher = cancel.as_ref().map(|state| {
+				let token = token.clone();
+				let state = std::sync::Arc::clone(state);
+				tokio::spawn(async move {
+					state.wait().await;
+					token.cancel();
+				})
+			});
+			let worker_token = token.clone();
+			let join = tokio::task::spawn_blocking(move || {
+				let query = search::Query {
+					patterns: &patterns,
+					lang: None,
+					selector: selector.as_deref(),
+					strictness,
+					captures: include_meta,
+				};
+				search::find_source(
+					&source,
+					language,
+					&query,
+					search::Page { offset, limit },
+					&worker_token,
+				)
+			});
+			let result = cancellable(
+				async move {
+					join
+						.await
+						.map_err(|err| {
+							FfiError::new(OMP_ERR_OTHER, format!("ast_match task failed: {err}"))
+						})?
+						.map_err(map_ast_error)
+				},
+				cancel,
+				timeout_ms,
+			)
+			.await;
+			if let Some(watcher) = watcher {
+				watcher.abort();
+			}
+			result
+		})?;
+		let total_matches = found.total_matches as u64;
+		let limit_reached = found.limit_reached;
+		let matches: Vec<OmpAstMatch> = found
+			.matches
+			.into_iter()
+			.map(|matched| ast_match_to_raw("", matched))
+			.collect();
+		let (matches, matches_len) = vec_into_raw(matches);
+		let (parse_errors, parse_errors_len) = raw_strings(found.warnings);
+		unsafe {
+			ptr::write(result, OmpAstMatchResult {
+				matches,
+				matches_len,
+				total_matches,
+				limit_reached: u8::from(limit_reached),
+				parse_errors,
+				parse_errors_len,
+			});
+		}
+		Ok(())
+	})
+}

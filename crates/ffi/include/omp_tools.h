@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OMP_TOOLS_ABI_VERSION "0.3.1"
+#define OMP_TOOLS_ABI_VERSION "0.4.0"
 #define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
 
 #define OMP_OK 0
@@ -46,6 +46,18 @@ typedef struct {
 /* ---------------------------------------------------------------- common */
 
 typedef struct omp_cancel omp_cancel;
+typedef struct omp_edit_store omp_edit_store;
+
+typedef struct {
+	char **items;
+	size_t len;
+} omp_string_list;
+
+typedef struct {
+	uint32_t *items;
+	size_t len;
+	uint8_t found;
+} omp_u32_list;
 
 omp_cancel *omp_cancel_new(void);
 void omp_cancel_abort(omp_cancel *cancel);
@@ -53,6 +65,9 @@ int32_t omp_cancel_is_aborted(const omp_cancel *cancel);
 void omp_cancel_free(omp_cancel *cancel);
 
 void omp_error_free(omp_error *error);
+void omp_string_free(char *value);
+void omp_string_list_free(omp_string_list *list);
+void omp_u32_list_free(omp_u32_list *list);
 
 /* Static null-terminated version strings, valid for the process lifetime. */
 const char *omp_tools_abi_version(void);
@@ -215,26 +230,46 @@ int32_t omp_glob(
 /* ------------------------------------------------------------- file read/write */
 
 typedef struct {
-	const char *path;
-	uint64_t offset;        /* byte offset into the file */
-	uint8_t has_max_bytes;
-	uint64_t max_bytes;
+	const char *path; /* path plus optional :selector (:raw, :N, :N-M, :N+K, :-N, raw:N-M) */
+	const char *cwd;
+	omp_edit_store *store; /* optional: records snapshot + seen lines for hashline */
+	uint64_t max_lines;    /* 0 -> default 3000 */
+	uint64_t max_bytes;    /* 0 -> default 51200 */
+	uint8_t hashline;      /* default 1: emit [path#TAG] + N:line rows */
+	uint8_t line_numbers;  /* when hashline=0, prefix N:line numbers */
+	const char *display_path;
 } omp_read_options;
 
 typedef struct {
-	uint8_t *data;
-	size_t data_len;
-	uint64_t file_size;
+	char *text;
+	char *resolved_path;
+	char *display_path;
+	char *tag; /* 4-hex snapshot tag or NULL */
+	uint8_t is_directory;
 	uint8_t truncated;
-	uint8_t is_binary;
+	uint8_t truncated_by; /* 0 none, 1 line limit, 2 byte limit */
+	uint64_t total_lines;
+	uint64_t returned_lines;
+	uint64_t total_bytes;
 } omp_read_result;
 
 typedef struct {
 	const char *path;
 	const uint8_t *data;
 	size_t data_len;
-	uint8_t create_parents;
+	const char *cwd;
+	omp_edit_store *store; /* optional: records written snapshot and returns tag */
+	uint8_t create_parents;          /* default 1 */
+	uint8_t strip_hashline_prefixes; /* default 1 */
 } omp_write_options;
+
+typedef struct {
+	uint64_t bytes_written;
+	uint8_t created;
+	uint8_t stripped_prefixes;
+	char *tag;
+	char *resolved_path;
+} omp_write_result;
 
 void omp_read_options_init(omp_read_options *options);
 void omp_read_result_free(omp_read_result *result);
@@ -244,34 +279,167 @@ int32_t omp_read_file(
 	omp_error *error);
 
 void omp_write_options_init(omp_write_options *options);
-int32_t omp_write_file(const omp_write_options *options, omp_error *error);
+void omp_write_result_free(omp_write_result *result);
+int32_t omp_write_file(
+	const omp_write_options *options,
+	omp_write_result *result,
+	omp_error *error);
 
-/* ------------------------------------------------------------------ edit */
+/* --------------------------------------------------------------- hashline */
+
+omp_edit_store *omp_edit_store_new(void);
+omp_edit_store *omp_edit_store_new_with_limits(
+	size_t max_paths,
+	size_t max_versions,
+	size_t max_total_bytes);
+void omp_edit_store_free(omp_edit_store *store);
+
+char *omp_edit_store_record_snapshot(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const char *text,
+	const uint32_t *seen_lines,
+	size_t seen_lines_len);
+char *omp_edit_store_record_snapshot_file(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const uint32_t *seen_lines,
+	size_t seen_lines_len);
+void omp_edit_store_record_seen_lines(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const char *tag,
+	const uint32_t *lines,
+	size_t lines_len);
+void omp_edit_store_record_seen_lines_from_body(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const char *tag,
+	const char *body);
+char *omp_edit_store_head_text(omp_edit_store *store, const char *absolute_path);
+char *omp_edit_store_head_hash(omp_edit_store *store, const char *absolute_path);
+char *omp_edit_store_by_hash_text(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const char *hash);
+int32_t omp_edit_store_seen_lines(
+	omp_edit_store *store,
+	const char *absolute_path,
+	const char *hash,
+	omp_u32_list *result,
+	omp_error *error);
+void omp_edit_store_invalidate(omp_edit_store *store, const char *absolute_path);
+void omp_edit_store_relocate(omp_edit_store *store, const char *from, const char *to);
+void omp_edit_store_clear(omp_edit_store *store);
+void omp_edit_store_close(omp_edit_store *store);
+
+char *omp_hashline_file_hash(const char *text);
+char *omp_hashline_format_header(const char *path, const char *tag);
+char *omp_hashline_format_numbered_lines(const char *text, uint32_t start_line);
+char *omp_hashline_strip_one_prefix(const char *line);
+int32_t omp_hashline_strip_prefixes(
+	const char *const *lines,
+	size_t lines_len,
+	omp_string_list *result,
+	omp_error *error);
+int32_t omp_hashline_strip_new_line_prefixes(
+	const char *const *lines,
+	size_t lines_len,
+	omp_string_list *result,
+	omp_error *error);
+int32_t omp_hashline_split_addressable_lines(
+	const char *text,
+	omp_string_list *result,
+	omp_error *error);
+uint8_t omp_hashline_is_read_truncation_notice(const char *line);
+
+typedef struct {
+	char *label;
+	uint64_t count;
+} omp_hashline_op_count;
+
+typedef struct {
+	omp_hashline_op_count *items;
+	size_t len;
+} omp_hashline_op_count_list;
+
+int32_t omp_hashline_count_ops(
+	const char *input,
+	omp_hashline_op_count_list *result,
+	omp_error *error);
+void omp_hashline_op_count_list_free(omp_hashline_op_count_list *list);
+
+typedef struct {
+	const char *cwd;
+	const char *home_dir;
+	uint8_t enforce_seen_lines;
+	uint32_t max_columns;
+	uint8_t block_auto_generated;
+	uint8_t plan_active;
+	const char *const *plan_writable_roots;
+	size_t plan_writable_roots_len;
+} omp_hashline_options;
+
+typedef struct {
+	char *path;
+	char *diff;
+	uint8_t has_first_changed_line;
+	uint32_t first_changed_line;
+	char *error;
+	char *op;
+	char *rename;
+} omp_hashline_preview_file;
+
+typedef struct {
+	omp_hashline_preview_file *files;
+	size_t len;
+} omp_hashline_preview_result;
+
+typedef struct {
+	char *path;
+	char *display_path;
+	char *op;
+	char *move_to;
+	char *diff;
+	uint8_t has_first_changed_line;
+	uint32_t first_changed_line;
+	char *old_text;
+	char *new_text;
+	uint8_t snapshots_pruned;
+	char *diagnostics_json;
+	omp_string_list warnings;
+	char *text;
+	uint8_t parse_regressed;
+	char *rejection;
+} omp_hashline_file_outcome;
 
 typedef struct {
 	char *text;
-	char *diff;
-	uint64_t files_changed;
-	uint8_t changed;
-} omp_edit_result;
+	uint8_t is_error;
+	char *error_kind;
+	omp_hashline_file_outcome *files;
+	size_t files_len;
+} omp_hashline_apply_result;
 
-void omp_edit_result_free(omp_edit_result *result);
+void omp_hashline_options_init(omp_hashline_options *options);
+void omp_hashline_preview_result_free(omp_hashline_preview_result *result);
+void omp_hashline_apply_result_free(omp_hashline_apply_result *result);
 
-/* mode: "replace" | "patch" | "apply_patch" | "hashline" | "sloppy".
- * replace/patch take JSON tool args; apply_patch/hashline/sloppy take their
- * raw wire payload. */
-int32_t omp_edit_apply(
-	const char *mode,
-	const char *input,
-	omp_edit_result *result,
+/* Preview a hashline payload against the store without writing. */
+int32_t omp_hashline_preview(
+	omp_edit_store *store,
+	const omp_hashline_options *options,
+	const char *payload,
+	omp_hashline_preview_result *result,
 	omp_error *error);
 
-int32_t omp_edit_replace(
-	const char *path,
-	const char *old_text,
-	const char *new_text,
-	uint8_t replace_all,
-	omp_edit_result *result,
+/* Apply a hashline payload. Invalid arguments return a non-zero status; edit
+ * rejections return 0 with result->is_error=1, error_kind and text. */
+int32_t omp_hashline_apply(
+	omp_edit_store *store,
+	const omp_hashline_options *options,
+	const char *payload,
+	omp_hashline_apply_result *result,
 	omp_error *error);
 
 /* --------------------------------------------------------------- ast tools */
@@ -335,6 +503,36 @@ int32_t omp_ast_grep(
 	const omp_ast_grep_options *options,
 	const omp_cancel *cancel,
 	omp_ast_grep_result *result,
+	omp_error *error);
+
+typedef struct {
+	const char *source;
+	const char *lang;
+	const char *const *patterns;
+	size_t patterns_len;
+	const char *selector;
+	uint32_t strictness;
+	uint32_t limit;
+	uint32_t offset;
+	uint8_t include_meta;
+	uint32_t timeout_ms;
+} omp_ast_match_options;
+
+typedef struct {
+	omp_ast_match *matches;
+	size_t matches_len;
+	uint64_t total_matches;
+	uint8_t limit_reached;
+	char **parse_errors;
+	size_t parse_errors_len;
+} omp_ast_match_result;
+
+void omp_ast_match_options_init(omp_ast_match_options *options);
+void omp_ast_match_result_free(omp_ast_match_result *result);
+int32_t omp_ast_match_source(
+	const omp_ast_match_options *options,
+	const omp_cancel *cancel,
+	omp_ast_match_result *result,
 	omp_error *error);
 
 typedef struct {

@@ -6088,8 +6088,8 @@ dependencies = [
  "omp-shell",
  "omp-vfs",
  "omp-xfs",
- "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
