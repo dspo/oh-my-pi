@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OMP_TOOLS_ABI_VERSION "0.2.0"
+#define OMP_TOOLS_ABI_VERSION "0.3.0"
 #define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
 
 #define OMP_OK 0
@@ -418,7 +418,61 @@ typedef struct {
 	const omp_env_var *env;
 	size_t env_len;
 	uint32_t timeout_ms; /* 0 = no timeout */
+	uint8_t observe_jobs; /* capture background jobs in omp_shell_result.jobs */
+	uint32_t job_limit;   /* 0 = unlimited */
 } omp_shell_run_options;
+
+typedef struct {
+	uint64_t token;
+	uint8_t has_parent;
+	uint64_t parent;
+	char *command;
+	uint8_t has_pid;
+	uint32_t pid;
+	uint8_t has_number;
+	uint32_t number;
+	uint8_t detached;
+	int64_t started_at_ms;
+} omp_shell_job_info;
+
+typedef struct {
+	uint8_t settled;
+	/* 1 exited, 2 signaled, 3 cancelled, 4 lost; 0 when not settled. */
+	uint8_t kind;
+	uint8_t has_status;
+	int32_t status;
+	char *signal;
+	int64_t ended_at_ms;
+} omp_shell_job_exit;
+
+typedef struct {
+	uint64_t token;
+	/* 1 settled, 2 output watermark changed. */
+	uint32_t kind;
+	omp_shell_job_exit exit;
+	omp_shell_job_info *children;
+	size_t children_len;
+	uint32_t stream;
+	uint64_t lines;
+	int64_t modified_ms;
+} omp_shell_job_event;
+
+typedef struct {
+	uint8_t found;
+	uint32_t id;
+	uint64_t from;
+	char **lines;
+	size_t lines_len;
+	uint64_t *clipped;
+	size_t clipped_len;
+	uint64_t first_kept_line;
+	uint64_t total;
+	uint8_t partial;
+	uint8_t open;
+	uint8_t binary;
+} omp_shell_job_lines;
+
+typedef void (*omp_job_event_callback)(const omp_shell_job_event *event, void *userdata);
 
 typedef struct {
 	uint8_t has_exit_code;
@@ -429,11 +483,15 @@ typedef struct {
 	uint8_t moved_cwd;
 	uint8_t errexit;
 	char *working_dir;
+	omp_shell_job_info *jobs;
+	size_t jobs_len;
 } omp_shell_result;
 
 void omp_shell_options_init(omp_shell_options *options);
 void omp_shell_run_options_init(omp_shell_run_options *options);
 void omp_shell_result_free(omp_shell_result *result);
+void omp_shell_job_exit_free(omp_shell_job_exit *result);
+void omp_shell_job_lines_free(omp_shell_job_lines *result);
 
 omp_shell *omp_shell_new(const omp_shell_options *options, omp_error *error);
 void omp_shell_free(omp_shell *shell);
@@ -459,6 +517,50 @@ int32_t omp_shell_execute(
 	omp_error *error);
 
 int32_t omp_shell_abort(omp_shell *shell, omp_error *error);
+
+/* Background-job observation/control. Requires a persistent omp_shell from
+ * omp_shell_new/fork and observe_jobs=1 on the run that started the job.
+ * Event pointers are borrowed for the callback duration only; copy what you
+ * keep. Callbacks normally run on an engine thread, so enqueue to the host
+ * event loop instead of blocking inside the callback. */
+
+void omp_shell_set_job_listener(
+	omp_shell *shell,
+	omp_job_event_callback callback,
+	void *userdata);
+void omp_shell_watch_job_output(omp_shell *shell, uint64_t token, uint8_t on);
+uint8_t omp_shell_cancel_job(omp_shell *shell, uint64_t token);
+void omp_shell_release_job(omp_shell *shell, uint64_t token);
+uint32_t omp_shell_live_background_job_count(const omp_shell *shell);
+
+int32_t omp_shell_job_get_exit(
+	omp_shell *shell,
+	uint64_t token,
+	omp_shell_job_exit *result,
+	omp_error *error);
+
+/* Blocks until the job settles, timeout_ms elapses (0 = no timeout), or
+ * cancel aborts. Returns OMP_ERR_TIMEOUT / OMP_ERR_CANCELLED respectively. */
+int32_t omp_shell_job_wait(
+	omp_shell *shell,
+	uint64_t token,
+	uint32_t timeout_ms,
+	const omp_cancel *cancel,
+	omp_shell_job_exit *result,
+	omp_error *error);
+
+/* Complete lines from a job stream (stream_id=0 is the job's own output).
+ * from_line is 1-based; newest=1 selects the last max_lines. */
+int32_t omp_shell_job_read_output(
+	omp_shell *shell,
+	uint64_t token,
+	uint32_t stream_id,
+	uint64_t from_line,
+	uint32_t max_lines,
+	uint8_t newest,
+	uint32_t max_line_bytes,
+	omp_shell_job_lines *result,
+	omp_error *error);
 
 #ifdef __cplusplus
 }

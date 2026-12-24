@@ -22,10 +22,10 @@ use std::{
 	path::Path,
 	ptr,
 	sync::{
-		Arc, OnceLock,
+		Arc, Condvar, Mutex, OnceLock,
 		atomic::{AtomicBool, Ordering},
 	},
-	time::Duration,
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::Notify;
@@ -313,7 +313,7 @@ fn write_zeroed<T>(out: *mut T) -> Result<(), FfiError> {
 // Version
 // ---------------------------------------------------------------------------
 
-static ABI_VERSION_BYTES: &[u8] = concat!("0.2.0", "\0").as_bytes();
+static ABI_VERSION_BYTES: &[u8] = concat!("0.3.0", "\0").as_bytes();
 static UPSTREAM_VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]
@@ -997,14 +997,125 @@ pub extern "C" fn omp_glob(
 // Shell
 // ---------------------------------------------------------------------------
 
+struct JobState {
+	lock:     Mutex<()>,
+	cv:       Condvar,
+	listener: Mutex<Option<JobListenerSlot>>,
+}
+
+impl Default for JobState {
+	fn default() -> Self {
+		Self { lock: Mutex::new(()), cv: Condvar::new(), listener: Mutex::new(None) }
+	}
+}
+
+#[derive(Clone, Copy)]
+struct JobListenerSlot {
+	callback: extern "C" fn(*const OmpShellJobEvent, *mut c_void),
+	userdata: usize,
+}
+
+impl JobState {
+	fn set_listener(&self, slot: Option<JobListenerSlot>) {
+		let mut listener = self
+			.listener
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		*listener = slot;
+	}
+
+	fn listener(&self) -> Option<JobListenerSlot> {
+		*self
+			.listener
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	fn notify(&self) {
+		let _guard = self
+			.lock
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		self.cv.notify_all();
+	}
+}
+
 pub struct OmpShell {
 	inner: omp_shell::Shell,
+	jobs:  Arc<JobState>,
 }
 
 /// Called for each streamed output chunk. `data` is UTF-8 bytes, valid only
 /// for the duration of the callback.
 pub type OmpChunkCallback =
 	Option<extern "C" fn(data: *const c_char, len: usize, userdata: *mut c_void)>;
+
+/// Called for each shell job event. Pointers in `event` are valid only for
+/// the duration of the callback.
+pub type OmpJobEventCallback =
+	Option<extern "C" fn(event: *const OmpShellJobEvent, userdata: *mut c_void)>;
+
+/// One observed shell background job.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellJobInfo {
+	pub token:         u64,
+	pub has_parent:    u8,
+	pub parent:        u64,
+	pub command:       *mut c_char,
+	pub has_pid:       u8,
+	pub pid:           u32,
+	pub has_number:    u8,
+	pub number:        u32,
+	pub detached:      u8,
+	pub started_at_ms: i64,
+}
+
+/// Terminal state of a tracked shell job.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellJobExit {
+	pub settled:     u8,
+	/// 1 exited, 2 signaled, 3 cancelled, 4 lost; 0 when not settled.
+	pub kind:        u8,
+	pub has_status:  u8,
+	pub status:      i32,
+	pub signal:      *mut c_char,
+	pub ended_at_ms: i64,
+}
+
+/// One job event delivered to `omp_shell_set_job_listener`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellJobEvent {
+	pub token:        u64,
+	/// 1 settled, 2 output watermark changed.
+	pub kind:         u32,
+	pub exit:         OmpShellJobExit,
+	pub children:     *mut OmpShellJobInfo,
+	pub children_len: usize,
+	pub stream:       u32,
+	pub lines:        u64,
+	pub modified_ms:  i64,
+}
+
+/// Complete output lines read from a tracked job's stream.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellJobLines {
+	pub found:           u8,
+	pub id:              u32,
+	pub from:            u64,
+	pub lines:           *mut *mut c_char,
+	pub lines_len:       usize,
+	pub clipped:         *mut u64,
+	pub clipped_len:     usize,
+	pub first_kept_line: u64,
+	pub total:           u64,
+	pub partial:         u8,
+	pub open:            u8,
+	pub binary:          u8,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1017,11 +1128,13 @@ pub struct OmpShellOptions {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct OmpShellRunOptions {
-	pub command:    *const c_char,
-	pub cwd:        *const c_char,
-	pub env:        *const OmpEnvVar,
-	pub env_len:    usize,
-	pub timeout_ms: u32,
+	pub command:      *const c_char,
+	pub cwd:          *const c_char,
+	pub env:          *const OmpEnvVar,
+	pub env_len:      usize,
+	pub timeout_ms:   u32,
+	pub observe_jobs: u8,
+	pub job_limit:    u32,
 }
 
 #[repr(C)]
@@ -1035,6 +1148,8 @@ pub struct OmpShellResult {
 	pub moved_cwd:     u8,
 	pub errexit:       u8,
 	pub working_dir:   *mut c_char,
+	pub jobs:          *mut OmpShellJobInfo,
+	pub jobs_len:      usize,
 }
 
 #[unsafe(no_mangle)]
@@ -1057,8 +1172,131 @@ pub extern "C" fn omp_shell_result_free(result: *mut OmpShellResult) {
 		return;
 	}
 	let result = unsafe { &mut *result };
+	free_job_infos(result.jobs, result.jobs_len);
 	free_c_string(result.working_dir);
 	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+fn free_job_infos(infos: *mut OmpShellJobInfo, len: usize) {
+	if infos.is_null() || len == 0 {
+		return;
+	}
+	let entries = unsafe { &mut *ptr::slice_from_raw_parts_mut(infos, len) };
+	for entry in entries {
+		free_c_string(entry.command);
+	}
+	free_boxed_slice(infos, len);
+}
+
+fn free_job_exit_fields(exit: &mut OmpShellJobExit) {
+	free_c_string(exit.signal);
+	exit.signal = ptr::null_mut();
+}
+
+fn system_time_to_ms(time: SystemTime) -> i64 {
+	match time.duration_since(UNIX_EPOCH) {
+		Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+		Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
+	}
+}
+
+fn job_infos_to_raw(infos: Vec<omp_shell::units::UnitInfo>) -> (*mut OmpShellJobInfo, usize) {
+	let converted = infos
+		.into_iter()
+		.map(|info| OmpShellJobInfo {
+			token:         info.token.0,
+			has_parent:    u8::from(info.parent.is_some()),
+			parent:        info.parent.map_or(0, |token| token.0),
+			command:       to_c_string(&info.command),
+			has_pid:       u8::from(info.pid.is_some()),
+			pid:           info.pid.unwrap_or(0),
+			has_number:    u8::from(info.number.is_some()),
+			number:        info.number.unwrap_or(0),
+			detached:      u8::from(info.detached),
+			started_at_ms: system_time_to_ms(info.started_at),
+		})
+		.collect();
+	vec_into_raw(converted)
+}
+
+fn empty_job_exit() -> OmpShellJobExit {
+	OmpShellJobExit {
+		settled:     0,
+		kind:        0,
+		has_status:  0,
+		status:      0,
+		signal:      ptr::null_mut(),
+		ended_at_ms: 0,
+	}
+}
+
+fn unit_exit_to_raw(exit: &omp_shell::units::UnitExit) -> OmpShellJobExit {
+	use omp_shell::units::UnitExitKind;
+	OmpShellJobExit {
+		settled:     1,
+		kind:        match exit.kind {
+			UnitExitKind::Exited => 1,
+			UnitExitKind::Signaled => 2,
+			UnitExitKind::Cancelled => 3,
+			UnitExitKind::Lost => 4,
+		},
+		has_status:  u8::from(exit.status.is_some()),
+		status:      exit.status.unwrap_or(0),
+		signal:      exit
+			.signal
+			.as_ref()
+			.map_or(ptr::null_mut(), |signal| to_c_string(&signal.to_string())),
+		ended_at_ms: system_time_to_ms(exit.ended_at),
+	}
+}
+
+fn deliver_job_event(event: omp_shell::units::UnitEvent, slot: JobListenerSlot) {
+	use omp_shell::units::UnitEvent;
+	let userdata = slot.userdata as *mut c_void;
+	match event {
+		UnitEvent::Settled { token, exit, children } => {
+			let mut exit_raw = unit_exit_to_raw(&exit);
+			let (children_ptr, children_len) = job_infos_to_raw(children);
+			let event = OmpShellJobEvent {
+				token: token.0,
+				kind: 1,
+				exit: exit_raw,
+				children: children_ptr,
+				children_len,
+				stream: 0,
+				lines: 0,
+				modified_ms: 0,
+			};
+			(slot.callback)(&event, userdata);
+			free_job_exit_fields(&mut exit_raw);
+			free_job_infos(children_ptr, children_len);
+		},
+		UnitEvent::Output { token, stream, lines, modified } => {
+			let event = OmpShellJobEvent {
+				token: token.0,
+				kind: 2,
+				exit: empty_job_exit(),
+				children: ptr::null_mut(),
+				children_len: 0,
+				stream,
+				lines,
+				modified_ms: system_time_to_ms(modified),
+			};
+			(slot.callback)(&event, userdata);
+		},
+	}
+}
+
+fn wrap_shell(inner: omp_shell::Shell) -> OmpShell {
+	let jobs = Arc::new(JobState::default());
+	let listener_jobs = Arc::clone(&jobs);
+	inner.set_job_listener(Some(Arc::new(move |event| {
+		if let Some(slot) = listener_jobs.listener() {
+			deliver_job_event(event, slot);
+		}
+		listener_jobs.notify();
+	})));
+	OmpShell { inner, jobs }
 }
 
 fn parse_shell_options(
@@ -1082,10 +1320,12 @@ fn parse_shell_options(
 }
 
 struct ParsedShellRun {
-	command:    String,
-	cwd:        Option<String>,
-	env:        Option<HashMap<String, String>>,
-	timeout_ms: Option<u32>,
+	command:      String,
+	cwd:          Option<String>,
+	env:          Option<HashMap<String, String>>,
+	timeout_ms:   Option<u32>,
+	observe_jobs: bool,
+	job_limit:    Option<u32>,
 }
 
 fn parse_shell_run_options(options: *const OmpShellRunOptions) -> Result<ParsedShellRun, FfiError> {
@@ -1097,22 +1337,33 @@ fn parse_shell_run_options(options: *const OmpShellRunOptions) -> Result<ParsedS
 	let cwd = parse_optional_cstr(options.cwd, "cwd")?;
 	let env = parse_env(options.env, options.env_len)?;
 	let timeout_ms = (options.timeout_ms != 0).then_some(options.timeout_ms);
-	Ok(ParsedShellRun { command, cwd, env, timeout_ms })
+	let job_limit = (options.job_limit != 0).then_some(options.job_limit);
+	Ok(ParsedShellRun {
+		command,
+		cwd,
+		env,
+		timeout_ms,
+		observe_jobs: options.observe_jobs != 0,
+		job_limit,
+	})
 }
 
 fn shell_result_to_raw(result: omp_shell::ShellRunResult) -> OmpShellResult {
+	let (jobs, jobs_len) = job_infos_to_raw(result.jobs);
 	OmpShellResult {
 		has_exit_code: u8::from(result.exit_code.is_some()),
-		exit_code:     result.exit_code.unwrap_or(0),
-		cancelled:     u8::from(result.cancelled),
-		timed_out:     u8::from(result.timed_out),
-		exited:        u8::from(result.exited),
-		moved_cwd:     u8::from(result.moved_cwd),
-		errexit:       u8::from(result.errexit),
-		working_dir:   result
+		exit_code: result.exit_code.unwrap_or(0),
+		cancelled: u8::from(result.cancelled),
+		timed_out: u8::from(result.timed_out),
+		exited: u8::from(result.exited),
+		moved_cwd: u8::from(result.moved_cwd),
+		errexit: u8::from(result.errexit),
+		working_dir: result
 			.working_dir
 			.as_deref()
 			.map_or(ptr::null_mut(), to_c_string),
+		jobs,
+		jobs_len,
 	}
 }
 
@@ -1154,7 +1405,7 @@ pub extern "C" fn omp_shell_new(
 ) -> *mut OmpShell {
 	let result = with_error(error, || {
 		let options = parse_shell_options(options)?;
-		Ok(Box::new(OmpShell { inner: omp_shell::Shell::new(Some(options)) }))
+		Ok(Box::new(wrap_shell(omp_shell::Shell::new(Some(options)))))
 	});
 	result.map_or(ptr::null_mut(), Box::into_raw)
 }
@@ -1172,7 +1423,7 @@ pub extern "C" fn omp_shell_fork(shell: *const OmpShell) -> *mut OmpShell {
 		return ptr::null_mut();
 	}
 	let fork = unsafe { (*shell).inner.fork() };
-	Box::into_raw(Box::new(OmpShell { inner: fork }))
+	Box::into_raw(Box::new(wrap_shell(fork)))
 }
 
 #[unsafe(no_mangle)]
@@ -1207,8 +1458,8 @@ pub extern "C" fn omp_shell_run(
 			let abort_token = cancel_token.emplace_abort_token();
 			let watcher = spawn_cancel_watcher(cancel, abort_token);
 			let run_options = omp_shell::ShellRunOptions {
-				observe_jobs: false,
-				job_limit:    None,
+				observe_jobs: parsed.observe_jobs,
+				job_limit:    parsed.job_limit,
 				command:      parsed.command,
 				cwd:          parsed.cwd,
 				env:          parsed.env,
@@ -1288,6 +1539,225 @@ pub extern "C" fn omp_shell_abort(shell: *mut OmpShell, error: *mut OmpError) ->
 		}
 		let shell = unsafe { &(*shell).inner };
 		runtime().block_on(shell.abort());
+		Ok(())
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Shell background jobs (`wait` backing subset)
+// ---------------------------------------------------------------------------
+
+fn to_c_string_array(values: Vec<String>) -> (*mut *mut c_char, usize) {
+	let converted = values.iter().map(|value| to_c_string(value)).collect();
+	vec_into_raw(converted)
+}
+
+fn free_c_string_array(ptr: *mut *mut c_char, len: usize) {
+	if ptr.is_null() || len == 0 {
+		return;
+	}
+	let entries = unsafe { &mut *ptr::slice_from_raw_parts_mut(ptr, len) };
+	for entry in entries {
+		free_c_string(*entry);
+	}
+	free_boxed_slice(ptr, len);
+}
+
+fn job_token(token: u64) -> omp_shell::bash::JobToken {
+	omp_shell::bash::JobToken(token)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_set_job_listener(
+	shell: *mut OmpShell,
+	callback: OmpJobEventCallback,
+	userdata: *mut c_void,
+) {
+	if shell.is_null() {
+		return;
+	}
+	let jobs = unsafe { &(*shell).jobs };
+	jobs.set_listener(
+		callback.map(|callback| JobListenerSlot { callback, userdata: userdata as usize }),
+	);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_watch_job_output(shell: *mut OmpShell, token: u64, on: u8) {
+	if shell.is_null() {
+		return;
+	}
+	unsafe { (*shell).inner.watch_job_output(job_token(token), on != 0) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_cancel_job(shell: *mut OmpShell, token: u64) -> u8 {
+	if shell.is_null() {
+		return 0;
+	}
+	u8::from(unsafe { (*shell).inner.cancel_job(job_token(token)) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_release_job(shell: *mut OmpShell, token: u64) {
+	if shell.is_null() {
+		return;
+	}
+	unsafe { (*shell).inner.release_job(job_token(token)) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_live_background_job_count(shell: *const OmpShell) -> u32 {
+	if shell.is_null() {
+		return 0;
+	}
+	runtime().block_on(unsafe { (*shell).inner.live_background_job_count() })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_exit_free(result: *mut OmpShellJobExit) {
+	if result.is_null() {
+		return;
+	}
+	let mut exit = unsafe { *result };
+	free_job_exit_fields(&mut exit);
+	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_get_exit(
+	shell: *mut OmpShell,
+	token: u64,
+	result: *mut OmpShellJobExit,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		if shell.is_null() {
+			return Err(invalid("shell is null"));
+		}
+		write_zeroed(result)?;
+		let shell = unsafe { &(*shell).inner };
+		if let Some(exit) = shell.job_exit(job_token(token)) {
+			unsafe { ptr::write(result, unit_exit_to_raw(&exit)) };
+		}
+		Ok(())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_wait(
+	shell: *mut OmpShell,
+	token: u64,
+	timeout_ms: u32,
+	cancel: *const OmpCancel,
+	result: *mut OmpShellJobExit,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		if shell.is_null() {
+			return Err(invalid("shell is null"));
+		}
+		write_zeroed(result)?;
+		let shell = unsafe { &*shell };
+		let cancel = cancel_state(cancel);
+		let deadline =
+			(timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+		loop {
+			let guard = shell
+				.jobs
+				.lock
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			if let Some(exit) = shell.inner.job_exit(job_token(token)) {
+				unsafe { ptr::write(result, unit_exit_to_raw(&exit)) };
+				return Ok(());
+			}
+			if cancel.as_ref().is_some_and(|state| state.is_aborted()) {
+				return Err(FfiError::new(OMP_ERR_CANCELLED, "job wait cancelled"));
+			}
+			let now = Instant::now();
+			let wait = match deadline {
+				Some(deadline) => {
+					if now >= deadline {
+						return Err(FfiError::new(OMP_ERR_TIMEOUT, "job wait timed out"));
+					}
+					deadline
+						.saturating_duration_since(now)
+						.min(Duration::from_millis(25))
+				},
+				None => Duration::from_millis(25),
+			};
+			let _ = shell
+				.jobs
+				.cv
+				.wait_timeout(guard, wait)
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+		}
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_lines_free(result: *mut OmpShellJobLines) {
+	if result.is_null() {
+		return;
+	}
+	let result = unsafe { &mut *result };
+	free_c_string_array(result.lines, result.lines_len);
+	free_boxed_slice(result.clipped, result.clipped_len);
+	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_read_output(
+	shell: *mut OmpShell,
+	token: u64,
+	stream_id: u32,
+	from_line: u64,
+	max_lines: u32,
+	newest: u8,
+	max_line_bytes: u32,
+	result: *mut OmpShellJobLines,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		if shell.is_null() {
+			return Err(invalid("shell is null"));
+		}
+		write_zeroed(result)?;
+		let shell = unsafe { &(*shell).inner };
+		let Some(taps) = shell.job_streams(job_token(token)) else {
+			return Ok(());
+		};
+		let Some(lines) =
+			taps.read_lines(stream_id, from_line, max_lines, newest != 0, max_line_bytes)
+		else {
+			return Ok(());
+		};
+		let id = lines.id;
+		let from = lines.from;
+		let first_kept_line = lines.first_kept_line;
+		let total = lines.total;
+		let partial = lines.partial;
+		let open = lines.open;
+		let binary = lines.binary;
+		let (lines_ptr, lines_len) = to_c_string_array(lines.lines);
+		let (clipped_ptr, clipped_len) = vec_into_raw(lines.clipped);
+		unsafe {
+			ptr::write(result, OmpShellJobLines {
+				found: 1,
+				id,
+				from,
+				lines: lines_ptr,
+				lines_len,
+				clipped: clipped_ptr,
+				clipped_len,
+				first_kept_line,
+				total,
+				partial: u8::from(partial),
+				open: u8::from(open),
+				binary: u8::from(binary),
+			});
+		}
 		Ok(())
 	})
 }
