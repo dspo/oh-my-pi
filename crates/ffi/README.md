@@ -61,6 +61,128 @@ against the workspace version.
 - `extern "C"` entry points catch Rust panics at the ABI boundary; C++ code
   must not let exceptions unwind through callbacks.
 
+## Binary size optimization (static linking)
+
+`libomp_tools.a` is an archive containing all tool backends; the compressed
+release archive (~30 MB) is not the size a host executable gains. What the host
+gains depends on which objects/sections its linker pulls in and whether it
+strips dead code.
+
+Measured on a local macOS arm64 release build (`target/release/libomp_tools.a`
+~82 MB raw; workspace profile uses `lto = "fat"`, `codegen-units = 1`):
+
+| Host uses | Link mode | Final executable |
+|---|---|---:|
+| only `omp_tools_abi_version()` | plain link | ~63 MB |
+| only `omp_tools_abi_version()` | `-Wl,-dead_strip` | ~17 KB |
+| grep buffer search only | `-Wl,-dead_strip` | ~44 MB (39 MB stripped) |
+| `omp_shell_new` + `omp_shell_run` | `-Wl,-dead_strip` | ~60 MB (51 MB stripped) |
+
+Without dead-code elimination, linking any single symbol can pull the large
+fat-LTO object (about 66 MB) into the host; always enable the platform linker
+flags below in release builds, and strip the final executable.
+
+### 1. Host linker flags (highest priority)
+
+Add dead-code elimination and section GC to the imported target or host link
+flags:
+
+```cmake
+if(APPLE)
+  set(_OMP_TOOLS_LINK_OPTIONS "-Wl,-dead_strip")
+elseif(MSVC)
+  set(_OMP_TOOLS_LINK_OPTIONS "/OPT:REF" "/OPT:ICF")
+else()
+  set(_OMP_TOOLS_LINK_OPTIONS "-Wl,--gc-sections")
+endif()
+
+target_link_options(my_harness PRIVATE ${_OMP_TOOLS_LINK_OPTIONS})
+# or set them on the imported target via INTERFACE_LINK_OPTIONS
+```
+
+Also:
+
+- strip release executables (`-s` / `strip` on Unix, `/DEBUG:NONE` on MSVC);
+- compile host translation units with `-ffunction-sections -fdata-sections`
+  when the host itself has unused code;
+- do not link with `--whole-archive` / `/WHOLEARCHIVE`.
+
+### 2. Split static libraries or use Cargo features
+
+The monolithic `omp-ffi` crate pulls `omp-xfs`, `omp-vfs`, `omp-edit`,
+`omp-ast` (tree-sitter grammars), and `omp-shell`/`omp-builtins` into one
+archive. Prefer splitting static libraries or gating dependencies with Cargo
+features so a host links only the tools it uses:
+
+```toml
+[features]
+default = ["grep", "glob", "read", "write", "edit"]
+grep = ["dep:omp-xfs"]
+glob = ["dep:omp-xfs"]
+read = ["dep:omp-vfs"]
+write = ["dep:omp-vfs"]
+edit = ["dep:omp-edit"]
+ast = ["dep:omp-ast"]
+shell = ["dep:omp-shell"]
+```
+
+Suggested release artifacts:
+
+```text
+libomp_tools_core.a     grep / glob / read / write / edit
+libomp_tools_ast.a      ast_grep / ast_edit
+libomp_tools_shell.a    bash + background-job wait subset
+```
+
+Keep a full all-tools archive as an opt-in convenience if needed. A host that
+only uses Grep should not link the shell/builtins or tree-sitter grammars.
+
+### 3. Trim `omp-builtins` feature set for the Bash backend
+
+`omp-shell` currently depends on `omp-builtins` with its default `utils`
+feature, which includes coreutils ports, `rg`, `fd`, `grep`, `find`, `sed`,
+`awk`, `jq`/jaq, tar, rsync, perl, and more. For a fork build that only needs a
+smaller Bash command surface, change the dependency to
+`default-features = false` and enable only the required `util.*` features
+(for example cat/echo/grep/rg/fd/find/sed/awk/jq and the ones your tool
+advertises). This removes large interpreters and archive/codec code that is
+never called.
+
+### 4. Dedicated FFI release profile
+
+The workspace `release` profile uses `lto = "fat"` and `codegen-units = 1`,
+which is optimized for one final application rather than a distributable
+static library. Consider a dedicated profile for the FFI archive:
+
+```toml
+[profile.ffi-release]
+inherits = "release"
+opt-level = "s"       # test "s" / "z" against "3" for your workload
+lto = "thin"          # finer object granularity than fat LTO
+codegen-units = 16
+strip = "symbols"
+panic = "unwind"      # keep: FFI catch_unwind turns panics into omp_error
+```
+
+Build with `cargo build --profile ffi-release -p omp-ffi`. Measure
+`opt-level = 3` / `"s"` / `"z"` and `lto = "fat"` / `"thin"` / `false` before
+choosing; tool calls are mostly I/O and regex work, so code-size optimization
+usually has little runtime cost. Do **not** use `panic = "abort"`: it would
+abort the host instead of returning `OMP_ERR_PANIC` through the C ABI.
+
+### 5. Track size in CI
+
+For each platform, record and compare:
+
+- static archive size;
+- a minimal host linked against the archive with the platform dead-strip flag;
+- a grep-only host and a shell-only host size;
+- stripped final executable size.
+
+Use `size`, `nm -S --size-sort`, or `llvm-size` to identify unexpected objects
+that survive dead-code elimination. Improvements should be validated against
+an actual host link, not just the compressed `.tar.gz` size.
+
 ## Host wiring per tool
 
 The C++ harness owns the model-facing tool loop, approvals, truncation/display
