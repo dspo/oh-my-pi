@@ -30,6 +30,10 @@ use std::{
 
 use tokio::sync::Notify;
 
+mod ast_tools;
+mod edit_tools;
+mod fs_tools;
+
 /// Success status.
 pub const OMP_OK: i32 = 0;
 /// A required argument or pointer was null, malformed, or out of range.
@@ -303,6 +307,23 @@ fn write_zeroed<T>(out: *mut T) -> Result<(), FfiError> {
 	}
 	unsafe { ptr::write(out, mem::zeroed()) };
 	Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Version
+// ---------------------------------------------------------------------------
+
+static ABI_VERSION_BYTES: &[u8] = concat!("0.2.0", "\0").as_bytes();
+static UPSTREAM_VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_tools_abi_version() -> *const c_char {
+	ABI_VERSION_BYTES.as_ptr().cast::<c_char>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_tools_upstream_version() -> *const c_char {
+	UPSTREAM_VERSION_BYTES.as_ptr().cast::<c_char>()
 }
 
 // ---------------------------------------------------------------------------

@@ -1,9 +1,9 @@
-name: FFI Release
+name: OMP Tools C ABI Release
 
 on:
   push:
     tags:
-      - "ffi-v*"
+      - "omp-tools-v*"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +29,23 @@ jobs:
         with:
           toolchain: nightly-2026-12-14
 
+      - name: Compute and verify versions
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          abi=$(tr -d '[:space:]' < crates/ffi/VERSION)
+          package="omp-tools-v${abi}-omp${upstream}"
+          echo "upstream=${upstream}" >> "$GITHUB_OUTPUT"
+          echo "abi=${abi}" >> "$GITHUB_OUTPUT"
+          echo "package=${package}" >> "$GITHUB_OUTPUT"
+          ref="${GITHUB_REF#refs/tags/}"
+          if [[ "$ref" == omp-tools-v* && "$ref" != "$package" ]]; then
+            echo "tag $ref does not match $package" >&2
+            exit 1
+          fi
+
       - name: Build static library
         run: cargo build --release --locked -p omp-ffi
 
@@ -37,7 +54,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="omp-tools-${{ matrix.platform }}"
+          package="${{ steps.version.outputs.package }}"
+          name="${package}-${{ matrix.platform }}"
           out="dist/$name"
           mkdir -p "$out/include" "$out/lib/cmake/omp_tools" "$out/share/licenses"
           cp crates/ffi/include/omp_tools.h "$out/include/"
@@ -53,7 +71,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "omp-tools-${{ matrix.platform }}"
+          $package = "${{ steps.version.outputs.package }}"
+          $name = "${package}-${{ matrix.platform }}"
           $out = "dist/$name"
           New-Item -ItemType Directory -Force -Path "$out/include", "$out/lib/cmake/omp_tools", "$out/share/licenses" | Out-Null
           Copy-Item crates/ffi/include/omp_tools.h "$out/include/"
@@ -74,7 +93,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release assets
-        if: startsWith(github.ref, 'refs/tags/ffi-v')
+        if: startsWith(github.ref, 'refs/tags/omp-tools-v')
         uses: softprops/action-gh-release@v2
         with:
           files: |

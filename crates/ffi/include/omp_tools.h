@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+#define OMP_TOOLS_ABI_VERSION "0.2.0"
+#define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
+
 #define OMP_OK 0
 #define OMP_ERR_INVALID_ARGUMENT 1
 #define OMP_ERR_CANCELLED 2
@@ -50,6 +53,10 @@ int32_t omp_cancel_is_aborted(const omp_cancel *cancel);
 void omp_cancel_free(omp_cancel *cancel);
 
 void omp_error_free(omp_error *error);
+
+/* Static null-terminated version strings, valid for the process lifetime. */
+const char *omp_tools_abi_version(void);
+const char *omp_tools_upstream_version(void);
 
 /* ------------------------------------------------------------------ grep */
 
@@ -203,6 +210,194 @@ int32_t omp_glob(
 	const omp_glob_options *options,
 	const omp_cancel *cancel,
 	omp_glob_result *result,
+	omp_error *error);
+
+/* ------------------------------------------------------------- file read/write */
+
+typedef struct {
+	const char *path;
+	uint64_t offset;        /* byte offset into the file */
+	uint8_t has_max_bytes;
+	uint64_t max_bytes;
+} omp_read_options;
+
+typedef struct {
+	uint8_t *data;
+	size_t data_len;
+	uint64_t file_size;
+	uint8_t truncated;
+	uint8_t is_binary;
+} omp_read_result;
+
+typedef struct {
+	const char *path;
+	const uint8_t *data;
+	size_t data_len;
+	uint8_t create_parents;
+} omp_write_options;
+
+void omp_read_options_init(omp_read_options *options);
+void omp_read_result_free(omp_read_result *result);
+int32_t omp_read_file(
+	const omp_read_options *options,
+	omp_read_result *result,
+	omp_error *error);
+
+void omp_write_options_init(omp_write_options *options);
+int32_t omp_write_file(const omp_write_options *options, omp_error *error);
+
+/* ------------------------------------------------------------------ edit */
+
+typedef struct {
+	char *text;
+	char *diff;
+	uint64_t files_changed;
+	uint8_t changed;
+} omp_edit_result;
+
+void omp_edit_result_free(omp_edit_result *result);
+
+/* mode: "replace" | "patch" | "apply_patch" | "hashline" | "sloppy".
+ * replace/patch take JSON tool args; apply_patch/hashline/sloppy take their
+ * raw wire payload. */
+int32_t omp_edit_apply(
+	const char *mode,
+	const char *input,
+	omp_edit_result *result,
+	omp_error *error);
+
+int32_t omp_edit_replace(
+	const char *path,
+	const char *old_text,
+	const char *new_text,
+	uint8_t replace_all,
+	omp_edit_result *result,
+	omp_error *error);
+
+/* --------------------------------------------------------------- ast tools */
+
+#define OMP_AST_STRICTNESS_CST 0
+#define OMP_AST_STRICTNESS_SMART 1
+#define OMP_AST_STRICTNESS_AST 2
+#define OMP_AST_STRICTNESS_RELAXED 3
+#define OMP_AST_STRICTNESS_SIGNATURE 4
+#define OMP_AST_STRICTNESS_TEMPLATE 5
+
+typedef struct {
+	char *key;
+	char *value;
+} omp_ast_meta;
+
+typedef struct {
+	char *path;
+	char *text;
+	uint32_t byte_start;
+	uint32_t byte_end;
+	uint32_t start_line;
+	uint32_t start_column;
+	uint32_t end_line;
+	uint32_t end_column;
+	omp_ast_meta *meta;
+	size_t meta_len;
+} omp_ast_match;
+
+typedef struct {
+	const char *const *patterns;
+	size_t patterns_len;
+	const char *lang;
+	const char *path;
+	const char *glob;
+	const char *selector;
+	uint32_t strictness;
+	uint32_t limit;
+	uint32_t offset;
+	uint8_t include_meta;
+	uint32_t timeout_ms;
+} omp_ast_grep_options;
+
+typedef struct {
+	omp_ast_match *matches;
+	size_t matches_len;
+	uint64_t total_matches;
+	uint64_t files_with_matches;
+	uint64_t files_searched;
+	uint8_t limit_reached;
+	char **parse_errors;
+	size_t parse_errors_len;
+	char **missing_grammars;
+	size_t missing_grammars_len;
+} omp_ast_grep_result;
+
+void omp_ast_grep_options_init(omp_ast_grep_options *options);
+void omp_ast_grep_result_free(omp_ast_grep_result *result);
+
+int32_t omp_ast_grep(
+	const omp_ast_grep_options *options,
+	const omp_cancel *cancel,
+	omp_ast_grep_result *result,
+	omp_error *error);
+
+typedef struct {
+	const char *pattern;
+	const char *replacement;
+} omp_ast_rewrite;
+
+typedef struct {
+	const omp_ast_rewrite *rewrites;
+	size_t rewrites_len;
+	const char *lang;
+	const char *path;
+	const char *glob;
+	const char *selector;
+	uint32_t strictness;
+	uint8_t dry_run;
+	uint32_t max_replacements; /* 0 = unlimited */
+	uint32_t max_files;        /* 0 = unlimited */
+	uint8_t fail_on_parse_error;
+	uint32_t timeout_ms;
+} omp_ast_edit_options;
+
+typedef struct {
+	char *path;
+	char *before;
+	char *after;
+	uint32_t byte_start;
+	uint32_t byte_end;
+	uint32_t deleted_length;
+	uint32_t start_line;
+	uint32_t start_column;
+	uint32_t end_line;
+	uint32_t end_column;
+} omp_ast_replace_change;
+
+typedef struct {
+	char *path;
+	uint64_t count;
+} omp_ast_file_change;
+
+typedef struct {
+	omp_ast_replace_change *changes;
+	size_t changes_len;
+	omp_ast_file_change *file_changes;
+	size_t file_changes_len;
+	uint64_t total_replacements;
+	uint64_t files_touched;
+	uint64_t files_searched;
+	uint8_t applied;
+	uint8_t limit_reached;
+	char **parse_errors;
+	size_t parse_errors_len;
+	char **missing_grammars;
+	size_t missing_grammars_len;
+} omp_ast_edit_result;
+
+void omp_ast_edit_options_init(omp_ast_edit_options *options);
+void omp_ast_edit_result_free(omp_ast_edit_result *result);
+
+int32_t omp_ast_edit(
+	const omp_ast_edit_options *options,
+	const omp_cancel *cancel,
+	omp_ast_edit_result *result,
 	omp_error *error);
 
 /* ----------------------------------------------------------------- shell */

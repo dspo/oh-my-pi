@@ -1,11 +1,17 @@
 # omp-ffi
 
-C ABI for oh-my-pi's `Grep`, `Glob`, and `Bash` tool backends.
+C ABI for oh-my-pi's file, search, edit, and shell tool backends.
 
 - `omp-xfs` supplies pi's grep dialect, glob dialect, gitignore-aware walk, and
   search limits.
-- `omp-shell` supplies the embedded Bash engine and its in-process builtins.
 - `omp-vfs` supplies the host filesystem used by both.
+- `omp-edit` supplies the edit engine (`replace`/`patch`/`apply_patch`/
+  `hashline`/`sloppy`).
+- `omp-ast` supplies ast-grep structural search and rewrite.
+- `omp-shell` supplies the embedded Bash engine and its in-process builtins.
+
+Exported tool families: `grep`, `glob`, `bash`, `read`, `write`, `edit`,
+`ast_grep`, `ast_edit`.
 
 The crate builds a static library (`libomp_tools.a` on Unix, `omp_tools.lib`
 on Windows) and exports the declarations in `include/omp_tools.h`.
@@ -46,7 +52,8 @@ target_link_libraries(my_harness PRIVATE omp_tools::omp_tools)
 
 ## CI
 
-`.github/workflows/ffi-release.yml` builds the static library on Linux, macOS,
-and Windows and attaches archives to GitHub Releases tagged `ffi-v*`. Manual
-runs with `workflow_dispatch` build and upload workflow artifacts without
-creating a release.
+`.github/workflows/omp-tools-release.yml` builds the static library on Linux,
+macOS, and Windows and attaches archives to GitHub Releases tagged
+`omp-tools-v<abi>-omp<upstream>` (for example
+`omp-tools-v0.2.0-omp19.8.14`). Manual runs with `workflow_dispatch` build and
+upload workflow artifacts without creating a release.

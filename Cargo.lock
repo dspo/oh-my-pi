@@ -6081,10 +6081,14 @@ name = "omp-ffi"
 version = "19.8.14"
 dependencies = [
  "anyhow",
+ "async-trait",
  "flume",
+ "omp-ast",
+ "omp-edit",
  "omp-shell",
  "omp-vfs",
  "omp-xfs",
+ "serde_json",
  "tokio",
 ]
 
