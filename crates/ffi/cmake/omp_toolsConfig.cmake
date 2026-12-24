@@ -23,13 +23,22 @@ if(NOT TARGET omp_tools::omp_tools)
     find_package(Threads REQUIRED)
     set(_OMP_TOOLS_SYSTEM_LIBS Threads::Threads ${CMAKE_DL_LIBS} dl rt util m)
   endif()
+  if(APPLE)
+    set(_OMP_TOOLS_LINK_OPTIONS "-Wl,-dead_strip")
+  elseif(MSVC)
+    set(_OMP_TOOLS_LINK_OPTIONS "/OPT:REF" "/OPT:ICF")
+  else()
+    set(_OMP_TOOLS_LINK_OPTIONS "-Wl,--gc-sections")
+  endif()
   set_target_properties(omp_tools::omp_tools PROPERTIES
     IMPORTED_LOCATION "${_OMP_TOOLS_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${_OMP_TOOLS_PREFIX}/include"
     INTERFACE_LINK_LIBRARIES "${_OMP_TOOLS_SYSTEM_LIBS}"
+    INTERFACE_LINK_OPTIONS "${_OMP_TOOLS_LINK_OPTIONS}"
   )
 endif()
 
 unset(_OMP_TOOLS_PREFIX)
 unset(_OMP_TOOLS_LIBRARY)
 unset(_OMP_TOOLS_SYSTEM_LIBS)
+unset(_OMP_TOOLS_LINK_OPTIONS)

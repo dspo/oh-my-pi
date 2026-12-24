@@ -21,10 +21,12 @@ cargo build --release -p omp-ffi
 ```
 
 The crate builds a static library (`libomp_tools.a` on Unix, `omp_tools.lib`
-on Windows) with the header in `include/omp_tools.h`. Release archives contain:
+on Windows) with the header in `include/omp_tools.h`. Release archives are
+published per feature variant (`full`, `core`, `core-ast`, `core-shell`); each
+archive contains:
 
 ```text
-omp-tools-v<abi>-omp<upstream>/
+omp-tools-v<abi>-omp<upstream>[-<variant>]/
 ├── include/omp_tools.h
 ├── lib/libomp_tools.a              # lib/omp_tools.lib on Windows
 ├── lib/cmake/omp_tools/omp_toolsConfig.cmake
@@ -63,125 +65,87 @@ against the workspace version.
 
 ## Binary size optimization (static linking)
 
-`libomp_tools.a` is an archive containing all tool backends; the compressed
-release archive (~30 MB) is not the size a host executable gains. What the host
-gains depends on which objects/sections its linker pulls in and whether it
-strips dead code.
+The release pipeline produces feature-gated static libraries instead of a
+single monolithic archive, and builds each variant with a suitable profile:
 
-Measured on a local macOS arm64 release build (`target/release/libomp_tools.a`
-~82 MB raw; workspace profile uses `lto = "fat"`, `codegen-units = 1`):
+| Variant | Features | CI profile | C ABI functions |
+|---|---|---|---|
+| `core` | grep, glob, read, write, edit | `ffi-release` | no AST/shell |
+| `core-ast` | core + ast | `ffi-release` | no shell |
+| `core-shell` | core + shell | `release` | no ast tools |
+| `full` | core + ast + shell | `release` | everything |
 
-| Host uses | Link mode | Final executable |
-|---|---|---:|
-| only `omp_tools_abi_version()` | plain link | ~63 MB |
-| only `omp_tools_abi_version()` | `-Wl,-dead_strip` | ~17 KB |
-| grep buffer search only | `-Wl,-dead_strip` | ~44 MB (39 MB stripped) |
-| `omp_shell_new` + `omp_shell_run` | `-Wl,-dead_strip` | ~60 MB (51 MB stripped) |
+`ffi-release` is defined in the workspace `Cargo.toml` as a thin-LTO,
+`codegen-units = 16` profile; shell-containing variants stay on the workspace
+`release` profile because its fat LTO currently gives the smaller final
+dead-stripped executable.
 
-Without dead-code elimination, linking any single symbol can pull the large
-fat-LTO object (about 66 MB) into the host; always enable the platform linker
-flags below in release builds, and strip the final executable.
+### What the repository already does for size
 
-### 1. Host linker flags (highest priority)
+- **Feature gating** (`crates/ffi/Cargo.toml`): `omp-xfs`, `omp-vfs`,
+  `omp-edit`, `omp-ast`, and `omp-shell` are optional dependencies selected by
+  `grep`, `glob`, `read`, `write`, `edit`, `ast`, and `shell` features.
+- **Release variants** (`.github/workflows/omp-tools-release.yml`): CI builds
+  and publishes `core`, `core-ast`, `core-shell`, and `full` archives per
+  platform. Each archive is self-contained (`libomp_tools.a` or
+  `omp_tools.lib`); link one variant matching the tools the host actually
+  uses.
+- **CMake link options** (`cmake/omp_toolsConfig.cmake`): the imported
+  `omp_tools::omp_tools` target now carries `-Wl,-dead_strip` on Apple,
+  `-Wl,--gc-sections` on Linux, and `/OPT:REF /OPT:ICF` on MSVC through
+  `INTERFACE_LINK_OPTIONS`, plus the required system libraries.
+- **Measured result** (local macOS arm64, release build, host linked with
+  dead stripping and stripped):
 
-Add dead-code elimination and section GC to the imported target or host link
-flags:
+  | Host uses | Before optimization | Current `core`/`core-ast` |
+  |---|---:|---:|
+  | only `omp_tools_abi_version()` | ~63 MB (no dead strip) / 17 KB | ~17 KB |
+  | grep buffer search only | ~39 MB stripped | ~2.5 MB stripped |
+  | shell (`omp_shell_new` + run) | ~51 MB stripped | ~51 MB stripped (`core-shell`/`full`) |
 
-```cmake
-if(APPLE)
-  set(_OMP_TOOLS_LINK_OPTIONS "-Wl,-dead_strip")
-elseif(MSVC)
-  set(_OMP_TOOLS_LINK_OPTIONS "/OPT:REF" "/OPT:ICF")
-else()
-  set(_OMP_TOOLS_LINK_OPTIONS "-Wl,--gc-sections")
-endif()
+  Raw archive sizes are ~34 MB for `core` and ~81 MB for shell variants (the
+  compressed `.tar.gz` is smaller); the host executable is what matters and
+  depends on the linked variant plus linker flags.
 
-target_link_options(my_harness PRIVATE ${_OMP_TOOLS_LINK_OPTIONS})
-# or set them on the imported target via INTERFACE_LINK_OPTIONS
-```
+### Optional host-side optimizations
 
-Also:
+- **Choose the smallest release variant**:
+  - no AST, no Bash: use `core`;
+  - AST tools only: use `core-ast`;
+  - Bash/wait but no AST: use `core-shell`;
+  - only use `full` when both AST and Bash tools are linked.
+- **Use the CMake target** (`find_package(omp_tools CONFIG REQUIRED)`), which
+  applies the platform dead-strip flags automatically. For a custom build
+  system add them yourself: `-Wl,-dead_strip` (Apple), `-Wl,--gc-sections`
+  (Linux), `/OPT:REF /OPT:ICF` (MSVC).
+- **Strip and optimize the final host**: `-s`/`strip` on Unix,
+  `/DEBUG:NONE` on MSVC, `-Os`/`-ffunction-sections -fdata-sections` where
+  useful, and host-side LTO if available. Never link the archive with
+  `--whole-archive` / `/WHOLEARCHIVE`.
+- **Build a custom subset from source** when needed:
 
-- strip release executables (`-s` / `strip` on Unix, `/DEBUG:NONE` on MSVC);
-- compile host translation units with `-ffunction-sections -fdata-sections`
-  when the host itself has unused code;
-- do not link with `--whole-archive` / `/WHOLEARCHIVE`.
+  ```sh
+  # example: grep/glob/read/write only
+  cargo build --profile ffi-release --locked -p omp-ffi \
+    --no-default-features --features grep,glob,read,write
+  ```
 
-### 2. Split static libraries or use Cargo features
-
-The monolithic `omp-ffi` crate pulls `omp-xfs`, `omp-vfs`, `omp-edit`,
-`omp-ast` (tree-sitter grammars), and `omp-shell`/`omp-builtins` into one
-archive. Prefer splitting static libraries or gating dependencies with Cargo
-features so a host links only the tools it uses:
-
-```toml
-[features]
-default = ["grep", "glob", "read", "write", "edit"]
-grep = ["dep:omp-xfs"]
-glob = ["dep:omp-xfs"]
-read = ["dep:omp-vfs"]
-write = ["dep:omp-vfs"]
-edit = ["dep:omp-edit"]
-ast = ["dep:omp-ast"]
-shell = ["dep:omp-shell"]
-```
-
-Suggested release artifacts:
-
-```text
-libomp_tools_core.a     grep / glob / read / write / edit
-libomp_tools_ast.a      ast_grep / ast_edit
-libomp_tools_shell.a    bash + background-job wait subset
-```
-
-Keep a full all-tools archive as an opt-in convenience if needed. A host that
-only uses Grep should not link the shell/builtins or tree-sitter grammars.
-
-### 3. Trim `omp-builtins` feature set for the Bash backend
-
-`omp-shell` currently depends on `omp-builtins` with its default `utils`
-feature, which includes coreutils ports, `rg`, `fd`, `grep`, `find`, `sed`,
-`awk`, `jq`/jaq, tar, rsync, perl, and more. For a fork build that only needs a
-smaller Bash command surface, change the dependency to
-`default-features = false` and enable only the required `util.*` features
-(for example cat/echo/grep/rg/fd/find/sed/awk/jq and the ones your tool
-advertises). This removes large interpreters and archive/codec code that is
-never called.
-
-### 4. Dedicated FFI release profile
-
-The workspace `release` profile uses `lto = "fat"` and `codegen-units = 1`,
-which is optimized for one final application rather than a distributable
-static library. Consider a dedicated profile for the FFI archive:
-
-```toml
-[profile.ffi-release]
-inherits = "release"
-opt-level = "s"       # test "s" / "z" against "3" for your workload
-lto = "thin"          # finer object granularity than fat LTO
-codegen-units = 16
-strip = "symbols"
-panic = "unwind"      # keep: FFI catch_unwind turns panics into omp_error
-```
-
-Build with `cargo build --profile ffi-release -p omp-ffi`. Measure
-`opt-level = 3` / `"s"` / `"z"` and `lto = "fat"` / `"thin"` / `false` before
-choosing; tool calls are mostly I/O and regex work, so code-size optimization
-usually has little runtime cost. Do **not** use `panic = "abort"`: it would
-abort the host instead of returning `OMP_ERR_PANIC` through the C ABI.
-
-### 5. Track size in CI
-
-For each platform, record and compare:
-
-- static archive size;
-- a minimal host linked against the archive with the platform dead-strip flag;
-- a grep-only host and a shell-only host size;
-- stripped final executable size.
-
-Use `size`, `nm -S --size-sort`, or `llvm-size` to identify unexpected objects
-that survive dead-code elimination. Improvements should be validated against
-an actual host link, not just the compressed `.tar.gz` size.
+  Available features: `grep`, `glob`, `read`, `write`, `edit`, `ast`,
+  `shell`, and the `core` convenience group. Link at most one static library
+  variant per host: common C ABI symbols (`omp_error_free`, cancellation,
+  version functions) would collide if two variants were linked together.
+- **Optional further source-level trimming**: `omp-shell` currently enables
+  `omp-builtins`'s full `utils` feature set (uutils ports, `jq`/jaq, tar,
+  rsync, perl, ast-grep, etc.). A custom fork build can switch that dependency
+  to `default-features = false` and enable only the required `util.*`
+  features (keeping at least `util.procs` for the shell host) to shrink the
+  shell variants further. This is not enabled by default because it changes
+  the Bash tool's builtin command surface.
+- **Avoid unused references in the host**: do not eagerly register tables of
+  all tool function pointers; call only the C ABI functions the host uses so
+  dead stripping can drop the rest.
+- **Measure on real links**: compare the host executable with `size`/`strip`,
+  not just `.tar.gz` size, when evaluating changes.
 
 ## Host wiring per tool
 

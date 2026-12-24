@@ -96,6 +96,21 @@ split-debuginfo = "off"
 opt-level = 3
 codegen-units = 16
 
+# Distribution profile for the C ABI static libraries: smaller objects than
+# `release`, finer linker granularity (thin LTO + multiple codegen units), and
+# size-biased optimization. Keep `panic = "unwind"` inherited so panics are
+# caught at the C ABI boundary instead of aborting the host.
+[profile.ffi-release]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+
+[profile.ffi-release.package."*"]
+opt-level = 3
+codegen-units = 16
+
 [profile.local]
 inherits = "release"
 # No LTO: the local addon is rebuilt on every edit, and thin LTO made each

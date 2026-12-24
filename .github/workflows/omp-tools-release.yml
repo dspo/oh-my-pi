@@ -46,8 +46,35 @@ jobs:
             exit 1
           fi
 
-      - name: Build static library
-        run: cargo build --release --locked -p omp-ffi
+      - name: Build static library variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          build_variant() {
+            local name="$1"
+            local features="$2"
+            local profile="$3"
+            cargo build --profile "$profile" --locked -p omp-ffi \
+              --no-default-features --features "$features"
+            if [ "$profile" = "ffi-release" ]; then
+              local dir="target/ffi-release"
+            else
+              local dir="target/release"
+            fi
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              cp "$dir/omp_tools.lib" "dist/lib_${name}.lib"
+            else
+              cp "$dir/libomp_tools.a" "dist/lib_${name}.a"
+            fi
+          }
+          # Smaller core variants use the size-oriented static-link profile.
+          build_variant core core ffi-release
+          build_variant core-ast core,ast ffi-release
+          # Shell-containing variants use the workspace release profile: its
+          # fat LTO produces the smaller dead-stripped host executable today.
+          build_variant core-shell core,shell release
+          build_variant full core,ast,shell release
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -56,16 +83,23 @@ jobs:
           set -euo pipefail
           package="${{ steps.version.outputs.package }}"
           name="${package}-${{ matrix.platform }}"
-          out="dist/$name"
-          mkdir -p "$out/include" "$out/lib/cmake/omp_tools" "$out/share/licenses"
-          cp crates/ffi/include/omp_tools.h "$out/include/"
-          cp target/release/libomp_tools.a "$out/lib/"
-          cp crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
-          cp LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
-          cp crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
-          cp crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
-          cp crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          for variant in core core-ast core-shell full; do
+            suffix="-$variant"
+            if [ "$variant" = "full" ]; then
+              suffix=""
+            fi
+            archive="${name}${suffix}"
+            out="dist/$archive"
+            mkdir -p "$out/include" "$out/lib/cmake/omp_tools" "$out/share/licenses"
+            cp crates/ffi/include/omp_tools.h "$out/include/"
+            cp "dist/lib_${variant}.a" "$out/lib/libomp_tools.a"
+            cp crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
+            cp LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
+            cp crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
+            cp crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
+            cp crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
+            tar -C dist -czf "dist/$archive.tar.gz" "$archive"
+          done
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -73,16 +107,25 @@ jobs:
         run: |
           $package = "${{ steps.version.outputs.package }}"
           $name = "${package}-${{ matrix.platform }}"
-          $out = "dist/$name"
-          New-Item -ItemType Directory -Force -Path "$out/include", "$out/lib/cmake/omp_tools", "$out/share/licenses" | Out-Null
-          Copy-Item crates/ffi/include/omp_tools.h "$out/include/"
-          Copy-Item target/release/omp_tools.lib "$out/lib/"
-          Copy-Item crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
-          Copy-Item LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
-          Copy-Item crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
-          Copy-Item crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
-          Copy-Item crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
-          Compress-Archive -Path $out -DestinationPath "dist/$name.zip"
+          $variants = @(
+            @{ Variant = "core"; Suffix = "-core" },
+            @{ Variant = "core-ast"; Suffix = "-core-ast" },
+            @{ Variant = "core-shell"; Suffix = "-core-shell" },
+            @{ Variant = "full"; Suffix = "" }
+          )
+          foreach ($v in $variants) {
+            $archive = "${name}$($v.Suffix)"
+            $out = "dist/$archive"
+            New-Item -ItemType Directory -Force -Path "$out/include", "$out/lib/cmake/omp_tools", "$out/share/licenses" | Out-Null
+            Copy-Item crates/ffi/include/omp_tools.h "$out/include/"
+            Copy-Item "dist/lib_$($v.Variant).lib" "$out/lib/omp_tools.lib"
+            Copy-Item crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
+            Copy-Item LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
+            Copy-Item crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
+            Copy-Item crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
+            Copy-Item crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
+            Compress-Archive -Path $out -DestinationPath "dist/$archive.zip"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
