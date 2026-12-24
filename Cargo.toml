@@ -8,6 +8,7 @@ members = [
    "crates/builtins",
    "crates/diff",
    "crates/edit",
+   "crates/ffi",
    "crates/iso",
    "crates/natives",
    "crates/predict",

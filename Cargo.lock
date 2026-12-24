@@ -6077,6 +6077,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omp-ffi"
+version = "19.8.14"
+dependencies = [
+ "anyhow",
+ "flume",
+ "omp-shell",
+ "omp-vfs",
+ "omp-xfs",
+ "tokio",
+]
+
+[[package]]
 name = "omp-iso"
 version = "19.8.14"
 dependencies = [

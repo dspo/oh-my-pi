@@ -1,0 +1,82 @@
+name: FFI Release
+
+on:
+  push:
+    tags:
+      - "ffi-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build-${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-14
+
+      - name: Build static library
+        run: cargo build --release --locked -p omp-ffi
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="omp-tools-${{ matrix.platform }}"
+          out="dist/$name"
+          mkdir -p "$out/include" "$out/lib/cmake/omp_tools" "$out/share/licenses"
+          cp crates/ffi/include/omp_tools.h "$out/include/"
+          cp target/release/libomp_tools.a "$out/lib/"
+          cp crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
+          cp LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
+          cp crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
+          cp crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
+          cp crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "omp-tools-${{ matrix.platform }}"
+          $out = "dist/$name"
+          New-Item -ItemType Directory -Force -Path "$out/include", "$out/lib/cmake/omp_tools", "$out/share/licenses" | Out-Null
+          Copy-Item crates/ffi/include/omp_tools.h "$out/include/"
+          Copy-Item target/release/omp_tools.lib "$out/lib/"
+          Copy-Item crates/ffi/cmake/omp_toolsConfig.cmake "$out/lib/cmake/omp_tools/"
+          Copy-Item LICENSE "$out/share/licenses/oh-my-pi-LICENSE"
+          Copy-Item crates/builtins/LICENSE "$out/share/licenses/omp-builtins-LICENSE"
+          Copy-Item crates/shell/NOTICE "$out/share/licenses/omp-shell-NOTICE"
+          Copy-Item crates/xfs/LICENSE "$out/share/licenses/omp-xfs-LICENSE"
+          Compress-Archive -Path $out -DestinationPath "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omp-tools-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish release assets
+        if: startsWith(github.ref, 'refs/tags/ffi-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
