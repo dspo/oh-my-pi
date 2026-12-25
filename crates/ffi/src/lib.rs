@@ -463,7 +463,7 @@ fn atomic_write_file(
 // Version
 // ---------------------------------------------------------------------------
 
-static ABI_VERSION_BYTES: &[u8] = concat!("0.4.0", "\0").as_bytes();
+static ABI_VERSION_BYTES: &[u8] = concat!("0.4.1", "\0").as_bytes();
 static UPSTREAM_VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]

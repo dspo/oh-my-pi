@@ -66,6 +66,44 @@ against the workspace version.
 - `extern "C"` entry points catch Rust panics at the ABI boundary; C++ code
   must not let exceptions unwind through callbacks.
 
+## Integration boundary: Rust engine primitives only
+
+oh-my-pi's tools are written across two layers: TypeScript tool classes in
+`packages/coding-agent/src/tools/` and Rust native engines behind the N-API
+addon (`@oh-my-pi/pi-natives`). `omp-ffi` exports the Rust engine layer, not
+the TypeScript tool layer.
+
+The C++ host owns everything the TypeScript tool layer normally provides:
+
+- tool schema, prompts, output text, grouping/pagination/truncation policy,
+  approval and plan/sandbox policy;
+- Read/Write features that live only in TS (URL/internal-URL reads, archive
+  members, PDF/SQLite/media handlers, LSP/ACP writethrough);
+- cross-call/cross-process session policy, including EditStore persistence
+  (the store is process-local in oh-my-pi too), shell state export/restore,
+  and split stdout/stderr for persistent shell runs (oh-my-pi's Bash tool
+  exposes merged output);
+- job/session orchestration such as wait across subagents/services/MCP,
+  task, todo, ask, memory, GitHub/GitLab/MCP tools, and OS-level sandboxing
+  for external processes.
+
+`omp-ffi` deliberately does not add engine capabilities beyond what the Rust
+crates already provide. Useful host-side mappings with the existing ABI:
+
+- **Grep -> hashline store**: group grep results by matched file and call
+  `omp_edit_store_record_snapshot_file(store, absolute_path, seen_lines,
+  seen_len)` with the line numbers actually shown to the model. This matches
+  oh-my-pi's TS grep behavior without changing `omp-xfs` (it re-reads the
+  matched files).
+- **AST cwd**: resolve the host's cwd to an absolute path before calling
+  `omp_ast_grep` / `omp_ast_edit`; `omp_ast_match_source` works on memory
+  source.
+- **Persistent shell state**: keep the same `omp_shell*` handle for the
+  session. Cross-process state restore is host policy; the ABI provides the
+  engine, not a serialization format.
+- **Background jobs**: the shell-job subset is exported; the host's global
+  job manager composes it with its own non-shell jobs and implements `wait`.
+
 ## Binary size optimization (static linking)
 
 The release pipeline produces feature-gated static libraries and builds each
@@ -325,5 +363,7 @@ in-process before PATH.
 `task`, `todo`, `ask`, `goal`, `retain`, `recall`, and `mcp` are agent/host
 orchestration layers in the TypeScript coding-agent, not standalone Rust
 crates. They belong in the C++ harness (or a separate future Rust crate).
-Read/write advanced content handlers (URLs, archives, PDFs, SQLite, media) and
-the `wait` non-shell job kinds are the remaining known gaps.
+Read/write advanced content handlers (URLs, archives, PDFs, SQLite, media),
+LSP/ACP writethrough, EditStore serialization, persistent-shell stream split
+and state export, host writable-root fences, and external-process sandboxing
+are likewise TS/host responsibilities, not `omp-ffi` engine features.

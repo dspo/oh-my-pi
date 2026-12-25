@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OMP_TOOLS_ABI_VERSION "0.4.0"
+#define OMP_TOOLS_ABI_VERSION "0.4.1"
 #define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
 
 #define OMP_OK 0
