@@ -68,34 +68,60 @@ against the workspace version.
 
 ## Integration boundary: Rust engine primitives only
 
-oh-my-pi's tools are written across two layers: TypeScript tool classes in
-`packages/coding-agent/src/tools/` and Rust native engines behind the N-API
-addon (`@oh-my-pi/pi-natives`). `omp-ffi` exports the Rust engine layer, not
-the TypeScript tool layer.
+oh-my-pi's tools are written across two layers:
 
-The C++ host owns everything the TypeScript tool layer normally provides:
+- **TypeScript tool classes** in `packages/coding-agent/src/tools/` own the
+  model-facing tool contract and host policy (schema, prompts, approvals,
+  formatting, grouping/pagination, session state, routing to URLs/media/
+  archives, orchestration).
+- **Rust native engines** behind the N-API addon (`@oh-my-pi/pi-natives`, built
+  from `crates/natives` plus `omp-xfs`, `omp-vfs`, `omp-edit`, `omp-ast`,
+  `omp-shell`, `omp-builtins`) own the deterministic native work.
 
-- tool schema, prompts, output text, grouping/pagination/truncation policy,
-  approval and plan/sandbox policy;
-- Read/Write features that live only in TS (URL/internal-URL reads, archive
-  members, PDF/SQLite/media handlers, LSP/ACP writethrough);
-- cross-call/cross-process session policy, including EditStore persistence
-  (the store is process-local in oh-my-pi too), shell state export/restore,
-  and split stdout/stderr for persistent shell runs (oh-my-pi's Bash tool
-  exposes merged output);
-- job/session orchestration such as wait across subagents/services/MCP,
-  task, todo, ask, memory, GitHub/GitLab/MCP tools, and OS-level sandboxing
-  for external processes.
+`omp-ffi` exports **only the Rust engine layer**. It is not a drop-in port of
+oh-my-pi's TypeScript tools. The C++ host must implement the tool semantics
+that omp's TypeScript tool layer normally provides. `omp-ffi` does not add
+engine capabilities beyond the Rust crates (no TS-layer port, no persistent
+EditStore blob, no host write fence, no shell state serialization, no split
+stdout/stderr for persistent runs, no task/MCP orchestration).
 
-`omp-ffi` deliberately does not add engine capabilities beyond what the Rust
-crates already provide. Useful host-side mappings with the existing ABI:
+### Exported engine capabilities
 
-- **Grep -> hashline store**: group grep results by matched file and call
+| Area | Exported C ABI capability |
+|---|---|
+| Common | `omp_error`, `omp_cancel`, version strings, string/list/u32 helpers |
+| Read | `omp_read_file`: local host file bytes + UTF-8/BOM/LF handling; inline selectors (`:N`, `:N-M`, `:N+K`, `:N-`, `:-N`, comma ranges, `:raw`, `:raw:N-M`); hashline `[path#TAG]` + `N:line` output; recursive directory listing (depth 2, 12 children/dir, uncapped root); `max_lines`/`max_bytes` truncation; optional store snapshot + seen-lines recording; `cwd`/`display_path` |
+| Write | `omp_write_file`: atomic sibling-temp + rename write, permission preservation, optional parent creation, hashline prefix stripping, optional store snapshot + tag |
+| Hashline edit | helper APIs (`omp_hashline_file_hash`, header/numbered-lines formatting, prefix stripping/splitting, truncation notice, op counting); in-memory `omp_edit_store` (snapshot/tag/seen-lines/history/relocate/clear); `omp_hashline_preview` and `omp_hashline_apply` over hashline payloads with per-file diff/outcome, unique-suffix recovery, atomic writes, and `block_auto_generated`/`plan_*` policy knobs |
+| Grep | compiled pi regex engine (literal fallback), in-memory buffer search, native filesystem search with glob/type/exclude/recursive/hidden/gitignore/follow-links/mode/context/caps; flat results + counts |
+| Glob | native filesystem glob walk with pi glob dialect, type/recursive/hidden/gitignore/cache/mtime/node_modules/exclude/limit options |
+| AST | path-based `omp_ast_grep`, `omp_ast_edit` (dry-run or write), in-memory `omp_ast_match_source`; linked grammars, selector/strictness/meta/limits, parse errors + `missing_grammars` |
+| Shell | persistent embedded Bash session (`new`/`run`/`execute`/`abort`/`fork`/`adopt`), cwd/env/session_env/snapshot_path (startup script), timeout/cancel, merged output chunk callback, in-process `omp-builtins` (`rg`/`grep`/`fd`/`find`/`sed`/`awk`/`jq`/...); shell background-job subset (observe_jobs, job listener, get_exit/wait/read_output/watch_output/cancel/release, live count) |
+
+### What omp's TypeScript tool layer adds — host responsibilities
+
+The host must reimplement the following tool semantics when replacing omp:
+
+| Tool | TS tool-layer work (host must implement unless FFI already covers it) |
+|---|---|
+| **Read** | URL/internal-URL routing and fetching, archive members, PDF/SQLite/media/notebook readers, special selectors (`:conflicts`, `:img`, `?q=`), special-file rejection/policies, line-selector format details/bracket context metadata, suffix/path recovery hints, approval tiers/exclusions, output details/notices, artifact-spill policies. FFI only covers local files/directories and the subset above. |
+| **Write** | archive/notebook/SQLite writers, LSP format-on-write + ACP bridge, file lock/write ordering, plan-mode/auto-generated/approval policy, selector-misfire guards, snapshot/conflict handling, writethrough diagnostics, host path policy. FFI writes native files atomically and optionally strips prefixes/records store. |
+| **Hashline edit** | tool schema/prompt/description, streamed-arguments/preview UX, approval and plan/sandbox policy, URL-resolution callbacks, LSP/ACP writethrough, multi-file host policy, session persistence of the store (process-local in omp too), rendering the tool result to the model. FFI provides store, preview, apply, recovery and atomic native writes. |
+| **Grep** | path/range filtering (`selectorLineRanges`), archive/URL search adapters, file grouping/output formatting, pagination (`skip`), per-file/global match caps, approval/exclusion policy, no-match hints, **seen-lines registration**: after grep, call `omp_edit_store_record_snapshot_file(store, abs_path, shown_line_numbers, n)` per matched file (omp's `grep.ts` does the equivalent via `recordSnapshotTags` + `recordFullySeenRows`). FFI returns flat matches; it does not record provenance during grep. |
+| **Glob** | root normalization/validation, approval policy, session ignore/exclude policy, grouped path output, result limits and hints, custom backend operations. FFI runs the configured native walk and returns matches. |
+| **Ast grep/edit** | schema/ops conversion, resolve session `cwd` to an absolute path before calling FFI (FFI uses the path it is given), approval policy, recording snapshots into the edit store after results, result formatting/warnings. FFI performs matching/rewriting/source matching; non-dry-run `omp_ast_edit` writes directly (no TS host writer/fence). |
+| **Bash** | approval analysis/interception, tool-command dispatch, user-shell snapshot creation for `snapshot_path` (omp's `shell-snapshot.ts` builds a startup rc snapshot; not runtime state export), output sanitization/truncation/spill/formatting, notice text, background-job promotion and async job manager, PTY/interactive path selection (not exported), command policy/blocklists, persistent-state restore policy, external-process sandboxing. FFI provides the embedded shell, builtins, merged chunks, timeouts/cancel and shell-job observation/wait operations. |
+| **Wait** | global job registry across shell jobs + host-built subagent/service/MCP tasks, wait-any/all discovery, idle/cache windows, settle-event coalescing, model-facing result text, agent-loop wakeups and cancellation propagation. FFI provides the shell job subset only. |
+| **Not exported at all** | `find` semantic search, `todo`, `ask`, `task`, `checkpoint`/`rewind`, `context_notes`, `new_context`, `memory_*`/`retain`/`recall`/`reflect`/`learn`, `manage_skill`, `lsp`, `debug`, `github`/`gitlab`, `web_search`, `security_scan`, `eval`, `computer`, browser/media/TTS/video tools, MCP/extension tools. These are host/agent-layer tools or need future Rust engine crates. |
+
+### Useful host mappings with the existing ABI
+
+- **Grep -> hashline store**: group grep matches by file and call
   `omp_edit_store_record_snapshot_file(store, absolute_path, seen_lines,
-  seen_len)` with the line numbers actually shown to the model. This matches
-  oh-my-pi's TS grep behavior without changing `omp-xfs` (it re-reads the
+  seen_lines_len)` with only the line numbers actually shown to the model. This
+  matches oh-my-pi's TS grep behavior without changing `omp-xfs` (it re-reads
   matched files).
-- **AST cwd**: resolve the host's cwd to an absolute path before calling
+- **AST cwd**: resolve the host cwd to an absolute path before calling
   `omp_ast_grep` / `omp_ast_edit`; `omp_ast_match_source` works on memory
   source.
 - **Persistent shell state**: keep the same `omp_shell*` handle for the
@@ -103,6 +129,9 @@ crates already provide. Useful host-side mappings with the existing ABI:
   engine, not a serialization format.
 - **Background jobs**: the shell-job subset is exported; the host's global
   job manager composes it with its own non-shell jobs and implements `wait`.
+- **Parity checklist for every host tool**: schema/prompt + path resolution +
+  approval/sandbox policy + output formatting/truncation + store/provenance
+  updates + session persistence + error/notice mapping + orchestration.
 
 ## Binary size optimization (static linking)
 
