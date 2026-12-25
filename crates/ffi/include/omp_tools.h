@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OMP_TOOLS_ABI_VERSION "0.5.0"
+#define OMP_TOOLS_ABI_VERSION "0.6.0"
 #define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
 
 #define OMP_OK 0
@@ -628,6 +628,140 @@ int32_t omp_edit_inspect(
 char *omp_edit_auto_generated_message(
 	const char *absolute_path,
 	const char *display_path);
+
+/* ------------------------------------------------------------------- pty */
+
+/* Host-independent PTY engine primitives (Unix PTY, Windows ConPTY).
+ *
+ * The engine owns PTY creation, raw byte output, input/resize, termination,
+ * and child/process-tree cleanup. Terminal emulation, keyboard encoding,
+ * rendering, service lifecycle, and the host UI event loop remain host code.
+ *
+ * Raw bytes are delivered unchanged through OUTPUT events: no UTF-8 decode,
+ * newline normalization, ANSI stripping, or escape sanitizing. The data
+ * pointer is borrowed for the callback duration only. Callbacks for one handle
+ * are serialized and ordered STARTED -> OUTPUT* -> EXIT (at most one of each).
+ * A callback may run on an engine worker thread and may start before
+ * omp_pty_start returns. Callbacks must not block indefinitely, and must not
+ * call omp_pty_free or a blocking omp_pty_wait on the same handle.
+ *
+ * omp_pty_start launches the child and returns without waiting for its exit.
+ * Spawn/setup failures are returned synchronously (OMP_ERR_IO / invalid args /
+ * OMP_ERR_CANCELLED); a child's non-zero exit is reported through EXIT/wait,
+ * not as a start error. One handle runs at most one child.
+ *
+ * argv is passed directly to the executable (host assembles any shell argv);
+ * no shell, rc file, direnv, or $SHELL policy is applied. cwd NULL inherits
+ * the host working directory; a non-directory cwd fails start. env entries
+ * override the inherited host environment (empty env_len inherits it whole).
+ * cols/rows of 0 use 120x40; dimensions are clamped to 20..400 x 5..200.
+ * timeout_ms > 0 starts a run deadline measured from successful spawn: expiry
+ * terminates the tree and reports timed_out=1.
+ *
+ * omp_pty_write takes raw bytes and is thread-safe; it fails when the handle
+ * is not running. omp_pty_resize is a no-op when not running. terminate sends
+ * a polite TERM/HUP wave then KILL after about 1s; kill force-terminates the
+ * process tree immediately. Both are idempotent and thread-safe. Cancelling a
+ * run (via omp_cancel passed to start or wait, or terminate/kill/free) marks
+ * the exit cancelled=1; start deadline expiry marks timed_out=1. The first
+ * termination cause wins.
+ *
+ * omp_pty_get_exit is non-blocking: an unfinished handle leaves the zeroed
+ * result with settled=0 and returns OMP_OK; a finished handle writes an EXIT
+ * event with settled=1. The same EXIT fields are delivered to the callback
+ * and returned by omp_pty_wait. omp_pty_wait with timeout_ms=0 waits forever;
+ * a wait timeout returns OMP_ERR_TIMEOUT without terminating the child. An
+ * aborted wait cancels the run, returns OMP_ERR_CANCELLED, and the eventual
+ * EXIT reports cancelled=1. Exit signalling is platform-specific: Unix
+ * reports has_exit_code/exit_code or signal; Windows reports the process exit
+ * code and signal=0. Non-zero child exit codes are not ABI errors.
+ *
+ * omp_pty_free on a running handle terminates/reaps the child tree, waits for
+ * active callbacks to return, and guarantees no callbacks after it returns.
+ * It blocks while a callback is running; never call it from a callback. The
+ * pointer is invalid after free. omp_pty_pid returns <= 0 when not running;
+ * omp_pty_is_running returns 1 until the root child exits or is terminated.
+ * omp_pty_awaits_input is a tri-state hint: 1 waits for input, 0 does not,
+ * -1 unknown/unsupported. It is heuristic (Linux foreground/termios probe;
+ * macOS echo-off probe; Windows always -1) and must not be used as the sole
+ * readiness check. */
+
+#define OMP_PTY_EVENT_STARTED 1
+#define OMP_PTY_EVENT_OUTPUT  2
+#define OMP_PTY_EVENT_EXIT    3
+
+typedef struct omp_pty omp_pty;
+
+typedef struct {
+	uint32_t kind;          /* OMP_PTY_EVENT_* */
+	int32_t pid;            /* STARTED */
+	const uint8_t *data;    /* OUTPUT: borrowed raw bytes, callback only */
+	size_t data_len;        /* OUTPUT */
+	uint8_t settled;        /* EXIT: 1; unfinished get_exit leaves 0 */
+	uint8_t cancelled;      /* EXIT: cancelled/terminated/killed */
+	uint8_t timed_out;      /* EXIT: start deadline expired */
+	uint8_t has_exit_code;  /* EXIT: exit_code is valid */
+	int32_t exit_code;      /* EXIT when has_exit_code != 0 */
+	int32_t signal;         /* EXIT: Unix signal number, or 0 */
+} omp_pty_event;
+
+typedef void (*omp_pty_event_callback)(
+	const omp_pty_event *event,
+	void *userdata);
+
+typedef struct {
+	const char *application;       /* executable path or name */
+	const char *const *args;       /* argv[1..], args_len entries */
+	size_t args_len;
+	const char *cwd;               /* NULL inherits host cwd */
+	const omp_env_var *env;        /* overrides inherited environment */
+	size_t env_len;
+	uint16_t cols;                 /* 0 -> 120 */
+	uint16_t rows;                 /* 0 -> 40 */
+	uint32_t timeout_ms;           /* 0 = no run deadline */
+	omp_pty_event_callback callback; /* optional event sink */
+	void *userdata;
+} omp_pty_start_options;
+
+omp_pty *omp_pty_new(omp_error *error);
+void omp_pty_free(omp_pty *pty);
+void omp_pty_start_options_init(omp_pty_start_options *options);
+
+int32_t omp_pty_start(
+	omp_pty *pty,
+	const omp_pty_start_options *options,
+	const omp_cancel *cancel,
+	omp_error *error);
+
+/* Thread-safe controls. write expects raw bytes; resize clamps dimensions and
+ * is a no-op when not running; terminate/kill are idempotent. */
+int32_t omp_pty_write(
+	omp_pty *pty,
+	const uint8_t *data,
+	size_t len,
+	omp_error *error);
+int32_t omp_pty_resize(
+	omp_pty *pty,
+	uint16_t cols,
+	uint16_t rows,
+	omp_error *error);
+int32_t omp_pty_terminate(omp_pty *pty, omp_error *error);
+int32_t omp_pty_kill(omp_pty *pty, omp_error *error);
+
+int32_t omp_pty_pid(const omp_pty *pty);
+uint8_t omp_pty_is_running(const omp_pty *pty);
+int32_t omp_pty_awaits_input(const omp_pty *pty);
+
+int32_t omp_pty_get_exit(
+	omp_pty *pty,
+	omp_pty_event *result,
+	omp_error *error);
+int32_t omp_pty_wait(
+	omp_pty *pty,
+	uint32_t timeout_ms,
+	const omp_cancel *cancel,
+	omp_pty_event *result,
+	omp_error *error);
 
 /* ----------------------------------------------------------------- shell */
 

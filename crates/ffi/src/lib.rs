@@ -51,6 +51,10 @@ mod grep_tools;
 #[cfg(feature = "grep")]
 pub use grep_tools::*;
 #[cfg(feature = "shell")]
+mod pty_tools;
+#[cfg(feature = "shell")]
+pub use pty_tools::*;
+#[cfg(feature = "shell")]
 mod shell_tools;
 #[cfg(feature = "shell")]
 pub use shell_tools::*;
@@ -463,7 +467,7 @@ fn atomic_write_file(
 // Version
 // ---------------------------------------------------------------------------
 
-static ABI_VERSION_BYTES: &[u8] = concat!("0.5.0", "\0").as_bytes();
+static ABI_VERSION_BYTES: &[u8] = concat!("0.6.0", "\0").as_bytes();
 static UPSTREAM_VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 #[unsafe(no_mangle)]

@@ -1,6 +1,6 @@
 # omp-ffi
 
-C ABI for oh-my-pi's file, search, hashline-edit, and shell tool backends.
+C ABI for oh-my-pi's file, search, hashline-edit, shell, and PTY engine backends.
 
 - `omp-xfs` supplies pi's grep dialect, glob dialect, gitignore-aware walk, and
   search limits.
@@ -8,12 +8,14 @@ C ABI for oh-my-pi's file, search, hashline-edit, and shell tool backends.
 - `omp-edit` supplies the complete hashline edit engine (parser, engine,
   snapshot store, tag recovery, clipboard/no-op guard).
 - `omp-ast` supplies ast-grep structural search, in-memory match, and rewrite.
-- `omp-shell` supplies the embedded Bash engine and its in-process builtins.
+- `omp-shell` supplies the embedded Bash engine, its in-process builtins, and the Unix PTY/proctree primitives used by the PTY engine.
 
 Exported tool families: `grep`, `glob`, `bash`, `read`, `write`, `hashline`
 (only edit mode), `ast_grep`, `ast_edit`, plus the shell-job subset needed to
-build a `wait` tool in a C++ host. There is no separate `ls` tool in oh-my-pi;
-directory listing is part of `read` (and is exported by `omp_read_file`).
+build a `wait` tool in a C++ host, and host-independent PTY engine primitives
+(`omp_pty_*`) for interactive console/service paths. There is no separate `ls`
+tool in oh-my-pi; directory listing is part of `read` (and is exported by
+`omp_read_file`).
 
 ## Build and package layout
 
@@ -97,6 +99,7 @@ stdout/stderr for persistent runs, no task/MCP orchestration).
 | Glob | native filesystem glob walk with pi glob dialect, type/recursive/hidden/gitignore/cache/mtime/node_modules/exclude/limit options |
 | AST | path-based `omp_ast_grep`, `omp_ast_edit` (dry-run or write), in-memory `omp_ast_match_source`; linked grammars, selector/strictness/meta/limits, parse errors + `missing_grammars` |
 | Shell | persistent embedded Bash session (`new`/`run`/`execute`/`abort`/`fork`/`adopt`), cwd/env/session_env/snapshot_path (startup script), timeout/cancel, merged output chunk callback, in-process `omp-builtins` (`rg`/`grep`/`fd`/`find`/`sed`/`awk`/`jq`/...); shell background-job subset (observe_jobs, job listener, get_exit/wait/read_output/watch_output/cancel/release, live count); `omp_shell_analyze_approval`; `omp_shell_repair_heredoc_continuations`; `omp_shell_pids` / `omp_shell_held_processes`; per-run host commands (`omp_shell_commands`); PipeStreams taps (`omp_pipe_streams_*`, `omp_shell_run_options.streams`, `omp_shell_job_streams`) |
+| PTY | `omp_pty_new/start/free`, raw-byte event callback (`STARTED`/`OUTPUT`/`EXIT`), raw `omp_pty_write`, `omp_pty_resize`, `omp_pty_terminate`/`kill`, `omp_pty_pid`/`is_running`, non-blocking `omp_pty_get_exit`, `omp_pty_wait` (timeout/cancel), `omp_pty_awaits_input`; Unix PTY + session/controlling tty, Windows ConPTY + Job Object; linked in the `shell` feature variants |
 | Edit helpers | `omp_edit_inspect` (payload paths/digests/file intents) and `omp_edit_auto_generated_message` in addition to the hashline helpers/store/preview/apply |
 
 ### What omp's TypeScript tool layer adds — host responsibilities
@@ -111,7 +114,7 @@ The host must reimplement the following tool semantics when replacing omp:
 | **Grep** | path/range filtering (`selectorLineRanges`), archive/URL search adapters, file grouping/output formatting, pagination (`skip`), per-file/global match caps, approval/exclusion policy, no-match hints, **seen-lines registration**: after grep, call `omp_edit_store_record_snapshot_file(store, abs_path, shown_line_numbers, n)` per matched file (omp's `grep.ts` does the equivalent via `recordSnapshotTags` + `recordFullySeenRows`). FFI returns flat matches; it does not record provenance during grep. |
 | **Glob** | root normalization/validation, approval policy, session ignore/exclude policy, grouped path output, result limits and hints, custom backend operations. FFI runs the configured native walk and returns matches. |
 | **Ast grep/edit** | schema/ops conversion, resolve session `cwd` to an absolute path before calling FFI (FFI uses the path it is given), approval policy, recording snapshots into the edit store after results, result formatting/warnings. FFI performs matching/rewriting/source matching; non-dry-run `omp_ast_edit` writes directly (no TS host writer/fence). |
-| **Bash** | approval analysis/interception, tool-command dispatch, user-shell snapshot creation for `snapshot_path` (omp's `shell-snapshot.ts` builds a startup rc snapshot; not runtime state export), output sanitization/truncation/spill/formatting, notice text, background-job promotion and async job manager, PTY/interactive path selection (not exported), command policy/blocklists, persistent-state restore policy, external-process sandboxing. FFI provides the embedded shell, builtins, merged chunks, timeouts/cancel and shell-job observation/wait operations. |
+| **Bash** | approval analysis/interception, tool-command dispatch, user-shell snapshot creation for `snapshot_path` (omp's `shell-snapshot.ts` builds a startup rc snapshot; not runtime state export), output sanitization/truncation/spill/formatting, notice text, background-job promotion and async job manager, PTY/interactive terminal UI, keyboard encoding and service lifecycle, command policy/blocklists, persistent-state restore policy, external-process sandboxing. FFI provides the embedded shell, builtins, merged chunks, timeouts/cancel, shell-job observation/wait operations, and raw PTY engine primitives (`omp_pty_*`). |
 | **Wait** | global job registry across shell jobs + host-built subagent/service/MCP tasks, wait-any/all discovery, idle/cache windows, settle-event coalescing, model-facing result text, agent-loop wakeups and cancellation propagation. FFI provides the shell job subset only. |
 | **Not exported at all** | `find` semantic search, `todo`, `ask`, `task`, `checkpoint`/`rewind`, `context_notes`, `new_context`, `memory_*`/`retain`/`recall`/`reflect`/`learn`, `manage_skill`, `lsp`, `debug`, `github`/`gitlab`, `web_search`, `security_scan`, `eval`, `computer`, browser/media/TTS/video tools, MCP/extension tools. These are host/agent-layer tools or need future Rust engine crates. |
 
@@ -134,7 +137,7 @@ The host must reimplement the following tool semantics when replacing omp:
   approval/sandbox policy + output formatting/truncation + store/provenance
   updates + session persistence + error/notice mapping + orchestration.
 
-## Explicitly out of scope (v0.5.0)
+## Explicitly out of scope (v0.6.0)
 
 The following omp/TS-layer or UX-only capabilities are intentionally **not**
 exported; the host implements or omits them:
@@ -165,6 +168,13 @@ exported; the host implements or omits them:
 - `ShellDeadline` pause/resume, one-shot split `executeShellStreams`;
 - `PipeStreams` is exported for run/job pipe taps, but run trace nodes and
   shell visualization are not.
+- terminal emulation, ANSI/VT rendering, keyboard protocol encoding
+  (kitty/modifyOtherKeys), clipboard, accessibility, readiness probes, service
+  managers, log persistence, and host UI/event-loop indirection for PTY
+  sessions; `omp_pty` only exports raw byte output and input bytes;
+- `omp_pty_adopt` / external PTY FD injection; the engine owns PTY creation
+  (if a host cannot create child processes in its environment, run the engine
+  on the other side of that boundary rather than injecting a foreign PTY).
 
 These are deliberate cuts to keep `omp-ffi` on the Rust engine boundary and
 avoid modifying upstream oh-my-pi crates.
@@ -398,6 +408,99 @@ URLs, archive members, PDFs, SQLite, images/audio/video, and selectors such as
   available and other languages are reported in `missing_grammars`.
 
 The host owns tool-level pagination/grouping/approval policy.
+
+### PTY interactive engine (`omp_pty_*`)
+
+`omp_pty*` is a host-independent PTY engine for interactive shells, full-screen
+tools, named services, and embedded console panels. It is included in the
+`shell` feature (`core-shell`/`full`), not in `core`/`core-ast`. The same C ABI
+runs on Unix (PTY) and Windows (ConPTY).
+
+```c
+static void on_pty_event(const omp_pty_event *ev, void *userdata) {
+    // Copy ev->data during the callback (raw bytes, borrowed), enqueue to the
+    // host UI/event loop, and never block here.
+    if (ev->kind == OMP_PTY_EVENT_EXIT) {
+        // ev->settled, cancelled, timed_out, has_exit_code, exit_code, signal
+    }
+}
+
+omp_pty *pty = omp_pty_new(&err);
+omp_pty_start_options opts;
+omp_pty_start_options_init(&opts);
+opts.application = "/bin/bash"; // argv[0]
+opts.args = bash_args;          // argv[1..]
+opts.args_len = bash_args_len;
+opts.cwd = session_cwd;          // NULL inherits host cwd
+opts.cols = 120; opts.rows = 40; // 0,0 also defaults to 120x40
+opts.callback = on_pty_event;
+opts.userdata = host_context;
+if (omp_pty_start(pty, &opts, cancel, &err) != OMP_OK) { /* spawn/setup error */ }
+// ... later: omp_pty_write(pty, bytes, len, &err);
+//            omp_pty_resize(pty, cols, rows, &err);
+//            omp_pty_terminate(pty, &err); // TERM/HUP then KILL after ~1s
+//            omp_pty_kill(pty, &err);     // immediate tree kill
+//            omp_pty_free(pty);           // kills/reaps and waits for callbacks
+```
+
+Contract details:
+
+- **Raw bytes**: `OUTPUT` callbacks receive the exact bytes read from the PTY
+  master (no UTF-8 decode, newline normalization, ANSI stripping, or escape
+  rewriting). Terminal line-discipline settings (for example `stty -opost` or
+  application modes) belong to the child/host; the engine does not rewrite
+  the bytes. Input is raw bytes as well.
+- **Threading**: callbacks run on one engine worker thread per handle, serial
+  and ordered `STARTED -> OUTPUT* -> EXIT`. They may fire before
+  `omp_pty_start` returns. Copy `data` during the callback; enqueue to your UI
+  loop and return promptly. Do not call `omp_pty_free` or a blocking
+  `omp_pty_wait` from inside a callback. `write/resize/terminate/kill` and
+  `get_exit` are thread-safe.
+- **Start/argv/cwd/env**: `application` + `args` are passed directly to the OS
+  executable; the engine applies no shell/rc/direnv/`$SHELL` policy. `argv[0]`
+  is `application` (`args` are `argv[1..]`). `cwd == NULL` inherits the host
+  process cwd; a non-directory `cwd` fails `omp_pty_start`. `env` entries
+  override the inherited host environment; `env_len == 0` inherits it whole.
+  Dimensions default to 120x40 and clamp to 20..400 columns by 5..200 rows.
+- **Lifecycle/errors**: one handle runs one child; a second successful start
+  on the same handle is rejected. Spawn/setup failures return
+  `OMP_ERR_IO` (or `OMP_ERR_INVALID_ARGUMENT`/`OMP_ERR_CANCELLED`) with
+  `omp_error`; a non-zero child exit is reported through `EXIT`/`wait`, not as
+  a start error. `omp_pty_get_exit` is non-blocking: unfinished leaves the
+  zeroed result (`settled == 0`) and returns `OMP_OK`; finished writes the same
+  `EXIT` fields as the callback and `wait`. `omp_pty_wait` with `timeout_ms=0`
+  waits forever; a wait timeout returns `OMP_ERR_TIMEOUT` without killing the
+  child. An aborted wait triggers termination and returns `OMP_ERR_CANCELLED`;
+  the eventual `EXIT` reports `cancelled == 1`.
+- **Termination/cancellation**: `omp_pty_start` accepts an `omp_cancel*` (the
+  cancel state is retained for the run); aborting it terminates the tree and
+  marks `cancelled`. `timeout_ms > 0` on start is a run deadline measured from
+  spawn; expiry terminates the tree and marks `timed_out` (`cancelled=0`).
+  `omp_pty_terminate` sends TERM + HUP (Unix) then escalates to KILL after
+  about 1s; Windows has no polite terminal signal, so it terminates the tree
+  immediately. `omp_pty_kill` kills the tree immediately. All are idempotent;
+  the first termination cause wins. Exit status is exposed as
+  `has_exit_code`/`exit_code` or `signal` on Unix; Windows reports the process
+  exit code and `signal=0`.
+- **Cleanup/ownership**: `omp_pty_free` on a running handle kills/reaps the
+  process tree (Unix pinned descendants/group; Windows Job Object with
+  kill-on-close plus proctree fallback), waits for active callbacks to return,
+  and guarantees no callback runs after it returns. It blocks while a callback
+  is running; never call it from a callback and never use the handle after
+  free. `omp_pty_pid` returns `<= 0` once the root child has exited or is not
+  running; `omp_pty_is_running` is `1` while the root child runs.
+- **Input-wait hint**: `omp_pty_awaits_input` is tri-state (`1` waiting, `0`
+  not waiting, `-1` unknown). It is heuristic: Linux checks terminal echo-off
+  and `/proc` foreground syscall state; macOS only detects echo-off and
+  returns unknown for echoing prompts; Windows always returns `-1`. Treat it
+  as an optional UI hint, not a service-ready probe.
+- **Platform coverage**: macOS arm64, Linux x86_64 (Unix PTY; session leader +
+  controlling tty; `setsid`/`TIOCSCTTY`), Windows x86_64 (ConPTY, cursor
+  handshake, UTF-16 argv/env, Job Object). The engine owns PTY creation and
+  does not install process-global signal handlers or reap unrelated children.
+  The engine is the single PTY implementation for all hosts linked to
+  `omp-ffi`; hosts only implement terminal rendering/input encoding/event-loop
+  delivery (and should share one such adapter in `dspo/thinking`).
 
 ### `bash` and the `wait` shell-job subset
 
