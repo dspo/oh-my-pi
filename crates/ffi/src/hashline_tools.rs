@@ -4,6 +4,7 @@
 use std::{
 	collections::HashSet,
 	ffi::c_char,
+	io::Read as _,
 	mem,
 	path::{Path, PathBuf},
 	ptr,
@@ -15,12 +16,16 @@ use std::{
 };
 
 use omp_edit::{
-	ApplyRequest, EditMode, EditStore, EditWriter, Location, PathPolicy, Resolved, Session,
-	WriteRequest, WriteResponse,
-	modes::hashline::{format as hl_format, prefixes as hl_prefixes, tokenizer as hl_tokenizer},
+	ApplyRequest, EditMode, EditStore, EditWriter, FileOpIntent, Location, PathPolicy, Resolved,
+	Session, WriteRequest, WriteResponse,
+	modes::{
+		self,
+		hashline::{format as hl_format, prefixes as hl_prefixes, tokenizer as hl_tokenizer},
+	},
 	path_policy::{RecoveryGlob, canonical_key},
 	session::SessionConfig,
 	store::file_hash,
+	stream_json::snapshot_from_text,
 	text::{normalize_to_lf, strip_bom},
 };
 
@@ -902,4 +907,157 @@ pub extern "C" fn omp_hashline_apply(
 		}
 		Ok(())
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Edit inspection / auto-generated guard helpers
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpEditMatcherEntry {
+	pub path:   *mut c_char,
+	pub digest: *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpEditFileOpIntent {
+	/// "delete" or "move".
+	pub kind: *mut c_char,
+	pub path: *mut c_char,
+	/// Destination for a move; NULL for delete.
+	pub to:   *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpEditInspection {
+	pub paths:        OmpStringList,
+	pub entries:      *mut OmpEditMatcherEntry,
+	pub entries_len:  usize,
+	pub file_ops:     *mut OmpEditFileOpIntent,
+	pub file_ops_len: usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_edit_inspection_free(result: *mut OmpEditInspection) {
+	if result.is_null() {
+		return;
+	}
+	let result = unsafe { &mut *result };
+	free_string_list(&mut result.paths);
+	if !result.entries.is_null() && result.entries_len > 0 {
+		let entries =
+			unsafe { &mut *ptr::slice_from_raw_parts_mut(result.entries, result.entries_len) };
+		for entry in entries {
+			free_c_string(entry.path);
+			free_c_string(entry.digest);
+		}
+		free_boxed_slice(result.entries, result.entries_len);
+	}
+	if !result.file_ops.is_null() && result.file_ops_len > 0 {
+		let ops =
+			unsafe { &mut *ptr::slice_from_raw_parts_mut(result.file_ops, result.file_ops_len) };
+		for op in ops {
+			free_c_string(op.kind);
+			free_c_string(op.path);
+			free_c_string(op.to);
+		}
+		free_boxed_slice(result.file_ops, result.file_ops_len);
+	}
+	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_edit_inspect(
+	mode: *const c_char,
+	args_json: *const c_char,
+	result: *mut OmpEditInspection,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		let mode = parse_required_cstr(mode, "mode")?;
+		let args_json = parse_required_cstr(args_json, "args_json")?;
+		let edit_mode =
+			EditMode::parse(&mode).ok_or_else(|| invalid(format!("unknown edit mode: {mode}")))?;
+		let engine = modes::engine_for(edit_mode, true, 0.95, false, 0);
+		let snapshot = snapshot_from_text(&args_json, false, true);
+		let inspection = engine.inspect(&snapshot);
+		let entries: Vec<OmpEditMatcherEntry> = inspection
+			.entries
+			.into_iter()
+			.map(|(path, digest)| OmpEditMatcherEntry {
+				path:   to_c_string(&path),
+				digest: to_c_string(&digest),
+			})
+			.collect();
+		let file_ops: Vec<OmpEditFileOpIntent> = inspection
+			.file_ops
+			.into_iter()
+			.map(|op| match op {
+				FileOpIntent::Delete { path } => OmpEditFileOpIntent {
+					kind: to_c_string("delete"),
+					path: to_c_string(&path),
+					to:   ptr::null_mut(),
+				},
+				FileOpIntent::Move { from, to } => OmpEditFileOpIntent {
+					kind: to_c_string("move"),
+					path: to_c_string(&from),
+					to:   to_c_string(&to),
+				},
+			})
+			.collect();
+		let (entries_ptr, entries_len) = vec_into_raw(entries);
+		let (file_ops_ptr, file_ops_len) = vec_into_raw(file_ops);
+		unsafe {
+			ptr::write(result, OmpEditInspection {
+				paths: string_list_from_vec(inspection.paths),
+				entries: entries_ptr,
+				entries_len,
+				file_ops: file_ops_ptr,
+				file_ops_len,
+			});
+		}
+		Ok(())
+	})
+}
+
+/// Return the auto-generated-file guard rejection message for `absolute_path`,
+/// or NULL when editable/unreadable (free returned string with
+/// `omp_string_free`).
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_edit_auto_generated_message(
+	absolute_path: *const c_char,
+	display_path: *const c_char,
+) -> *mut c_char {
+	let message = (|| {
+		let absolute = parse_required_cstr(absolute_path, "absolute_path").ok()?;
+		let display = parse_required_cstr(display_path, "display_path").ok()?;
+		let mut file = std::fs::File::open(&absolute).ok()?;
+		let mut head = [0u8; 1024];
+		let mut total = 0usize;
+		loop {
+			let read = file.read(&mut head[total..]).ok()?;
+			if read == 0 {
+				break;
+			}
+			total += read;
+			if total == head.len() {
+				break;
+			}
+		}
+		let policy = PathPolicy {
+			cwd:                  PathBuf::new(),
+			home_dir:             PathBuf::new(),
+			url_schemes:          Vec::new(),
+			url_alias_schemes:    Vec::new(),
+			plan_writable_roots:  Vec::new(),
+			plan_active:          false,
+			block_auto_generated: true,
+		};
+		policy.auto_generated_message(&display, &head[..total])
+	})();
+	message.map_or(ptr::null_mut(), |message| to_c_string(&message))
 }

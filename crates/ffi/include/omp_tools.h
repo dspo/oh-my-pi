@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OMP_TOOLS_ABI_VERSION "0.4.1"
+#define OMP_TOOLS_ABI_VERSION "0.5.0"
 #define OMP_TOOLS_UPSTREAM_VERSION "19.8.14"
 
 #define OMP_OK 0
@@ -598,11 +598,45 @@ int32_t omp_ast_edit(
 	omp_ast_edit_result *result,
 	omp_error *error);
 
+/* ------------------------------------------------------- edit inspection */
+
+typedef struct {
+	char *path;
+	char *digest;
+} omp_edit_matcher_entry;
+
+typedef struct {
+	char *kind; /* "delete" or "move" */
+	char *path;
+	char *to;   /* destination for move, NULL for delete */
+} omp_edit_file_op_intent;
+
+typedef struct {
+	omp_string_list paths;
+	omp_edit_matcher_entry *entries;
+	size_t entries_len;
+	omp_edit_file_op_intent *file_ops;
+	size_t file_ops_len;
+} omp_edit_inspection;
+
+void omp_edit_inspection_free(omp_edit_inspection *result);
+int32_t omp_edit_inspect(
+	const char *mode,
+	const char *args_json,
+	omp_edit_inspection *result,
+	omp_error *error);
+char *omp_edit_auto_generated_message(
+	const char *absolute_path,
+	const char *display_path);
+
 /* ----------------------------------------------------------------- shell */
 
 typedef struct omp_shell omp_shell;
 
 typedef void (*omp_chunk_callback)(const char *data, size_t len, void *userdata);
+
+typedef struct omp_pipe_streams omp_pipe_streams;
+typedef struct omp_shell_commands omp_shell_commands;
 
 typedef struct {
 	const omp_env_var *session_env;
@@ -618,6 +652,8 @@ typedef struct {
 	uint32_t timeout_ms; /* 0 = no timeout */
 	uint8_t observe_jobs; /* capture background jobs in omp_shell_result.jobs */
 	uint32_t job_limit;   /* 0 = unlimited */
+	omp_pipe_streams *streams;          /* optional PipeStreams taps for this run */
+	const omp_shell_commands *commands; /* optional host commands for this run */
 } omp_shell_run_options;
 
 typedef struct {
@@ -759,6 +795,202 @@ int32_t omp_shell_job_read_output(
 	uint32_t max_line_bytes,
 	omp_shell_job_lines *result,
 	omp_error *error);
+
+/* ------------------------------------------------ shell command injection */
+
+typedef struct {
+	const char *name;
+	uint32_t pid;
+} omp_shell_command_job;
+
+typedef struct {
+	const char *name;
+	const char *const *argv;
+	size_t argv_len;
+	const char *cwd;
+	const uint8_t *stdin;
+	size_t stdin_len;
+	const omp_shell_command_job *jobs;
+	size_t jobs_len;
+} omp_shell_command_request;
+
+typedef struct {
+	const char *stdout;
+	size_t stdout_len;
+	const char *stderr;
+	size_t stderr_len;
+	int32_t exit_code;
+	uint8_t failed;
+	const char *error;
+	size_t error_len;
+} omp_shell_command_response;
+
+typedef void (*omp_shell_command_handler)(
+	const omp_shell_command_request *request,
+	omp_shell_command_response *response,
+	void *userdata);
+
+struct omp_shell_commands {
+	const char *const *names;
+	size_t names_len;
+	omp_shell_command_handler handler;
+	void *userdata;
+};
+
+/* ------------------------------------------- approval / heredoc / process */
+
+typedef struct {
+	char *text;
+	char *without_assigns_text;
+	omp_string_list assign_names;
+	omp_string_list argv;
+	omp_u32_list glob_word_indices;
+	uint8_t expansion_free;
+	uint8_t strictly_literal;
+} omp_approval_simple_command;
+
+typedef struct {
+	char *text;
+	uint8_t has_simple;
+	omp_approval_simple_command simple;
+	uint8_t syntactically_stateful;
+	omp_string_list *stage_commands;
+	size_t stage_commands_len;
+	omp_string_list restriction_segments;
+} omp_approval_and_clause;
+
+typedef struct {
+	uint8_t valid;
+	uint8_t has_control_chars;
+	uint8_t has_comment;
+	uint8_t has_single;
+	omp_approval_simple_command single;
+	uint8_t has_and_chain;
+	omp_approval_and_clause *and_chain;
+	size_t and_chain_len;
+	omp_string_list restriction_segments;
+	uint8_t restriction_incomplete;
+} omp_bash_approval_analysis;
+
+void omp_bash_approval_analysis_free(omp_bash_approval_analysis *result);
+int32_t omp_shell_analyze_approval(
+	const char *command,
+	const char *dialect, /* "bash" or "zsh"; NULL = "bash" */
+	omp_bash_approval_analysis *result,
+	omp_error *error);
+
+/* On success *result is an owned repaired script, or NULL when no repair
+ * applies; free with omp_string_free. */
+int32_t omp_shell_repair_heredoc_continuations(
+	const char *script,
+	char **result,
+	omp_error *error);
+
+typedef struct {
+	int32_t *items;
+	size_t len;
+} omp_i32_list;
+
+typedef struct {
+	int32_t pid;
+	uint8_t detached;
+	uint8_t has_job;
+	uint64_t job;
+} omp_shell_held_process;
+
+typedef struct {
+	omp_shell_held_process *items;
+	size_t len;
+} omp_shell_held_process_list;
+
+void omp_i32_list_free(omp_i32_list *list);
+void omp_shell_held_process_list_free(omp_shell_held_process_list *list);
+int32_t omp_shell_pids(
+	const omp_shell *shell,
+	omp_i32_list *result,
+	omp_error *error);
+int32_t omp_shell_held_processes(
+	const omp_shell *shell,
+	omp_shell_held_process_list *result,
+	omp_error *error);
+
+/* ----------------------------------------------------------- PipeStreams */
+
+typedef struct {
+	uint32_t id;
+	char *kind; /* "output" | "pipe" | "file" */
+	char *producer;
+	char *consumer;
+	uint64_t total;
+	uint8_t open;
+	int64_t modified_ms;
+	uint64_t lines;
+	uint8_t partial;
+	uint64_t first_kept_line;
+	uint8_t binary;
+	uint8_t has_replaced_by;
+	uint32_t replaced_by;
+} omp_pipe_stream_info;
+
+typedef struct {
+	omp_pipe_stream_info *items;
+	size_t len;
+} omp_pipe_stream_info_list;
+
+typedef struct {
+	uint8_t found;
+	uint64_t start;
+	uint64_t end;
+	uint8_t *data;
+	size_t data_len;
+	uint8_t open;
+} omp_pipe_stream_chunk;
+
+typedef struct {
+	uint8_t found;
+	uint32_t id;
+	uint64_t from;
+	char **lines;
+	size_t lines_len;
+	uint64_t *clipped;
+	size_t clipped_len;
+	uint64_t first_kept_line;
+	uint64_t total;
+	uint8_t partial;
+	uint8_t open;
+	uint8_t binary;
+} omp_pipe_stream_lines;
+
+omp_pipe_streams *omp_pipe_streams_new(void);
+void omp_pipe_streams_free(omp_pipe_streams *streams);
+void omp_pipe_stream_info_list_free(omp_pipe_stream_info_list *list);
+void omp_pipe_stream_chunk_free(omp_pipe_stream_chunk *chunk);
+void omp_pipe_stream_lines_free(omp_pipe_stream_lines *lines);
+int32_t omp_pipe_streams_list(
+	const omp_pipe_streams *streams,
+	omp_pipe_stream_info_list *result,
+	omp_error *error);
+int32_t omp_pipe_streams_scan(
+	const omp_pipe_streams *streams,
+	omp_pipe_stream_info_list *result,
+	omp_error *error);
+int32_t omp_pipe_streams_read(
+	const omp_pipe_streams *streams,
+	uint32_t id,
+	uint64_t from,
+	uint8_t has_from,
+	omp_pipe_stream_chunk *result,
+	omp_error *error);
+int32_t omp_pipe_streams_read_lines(
+	const omp_pipe_streams *streams,
+	uint32_t id,
+	uint64_t from_line,
+	uint32_t max_lines,
+	uint8_t newest,
+	uint32_t max_line_bytes,
+	omp_pipe_stream_lines *result,
+	omp_error *error);
+omp_pipe_streams *omp_shell_job_streams(omp_shell *shell, uint64_t token);
 
 #ifdef __cplusplus
 }

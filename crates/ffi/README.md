@@ -96,7 +96,8 @@ stdout/stderr for persistent runs, no task/MCP orchestration).
 | Grep | compiled pi regex engine (literal fallback), in-memory buffer search, native filesystem search with glob/type/exclude/recursive/hidden/gitignore/follow-links/mode/context/caps; flat results + counts |
 | Glob | native filesystem glob walk with pi glob dialect, type/recursive/hidden/gitignore/cache/mtime/node_modules/exclude/limit options |
 | AST | path-based `omp_ast_grep`, `omp_ast_edit` (dry-run or write), in-memory `omp_ast_match_source`; linked grammars, selector/strictness/meta/limits, parse errors + `missing_grammars` |
-| Shell | persistent embedded Bash session (`new`/`run`/`execute`/`abort`/`fork`/`adopt`), cwd/env/session_env/snapshot_path (startup script), timeout/cancel, merged output chunk callback, in-process `omp-builtins` (`rg`/`grep`/`fd`/`find`/`sed`/`awk`/`jq`/...); shell background-job subset (observe_jobs, job listener, get_exit/wait/read_output/watch_output/cancel/release, live count) |
+| Shell | persistent embedded Bash session (`new`/`run`/`execute`/`abort`/`fork`/`adopt`), cwd/env/session_env/snapshot_path (startup script), timeout/cancel, merged output chunk callback, in-process `omp-builtins` (`rg`/`grep`/`fd`/`find`/`sed`/`awk`/`jq`/...); shell background-job subset (observe_jobs, job listener, get_exit/wait/read_output/watch_output/cancel/release, live count); `omp_shell_analyze_approval`; `omp_shell_repair_heredoc_continuations`; `omp_shell_pids` / `omp_shell_held_processes`; per-run host commands (`omp_shell_commands`); PipeStreams taps (`omp_pipe_streams_*`, `omp_shell_run_options.streams`, `omp_shell_job_streams`) |
+| Edit helpers | `omp_edit_inspect` (payload paths/digests/file intents) and `omp_edit_auto_generated_message` in addition to the hashline helpers/store/preview/apply |
 
 ### What omp's TypeScript tool layer adds — host responsibilities
 
@@ -132,6 +133,41 @@ The host must reimplement the following tool semantics when replacing omp:
 - **Parity checklist for every host tool**: schema/prompt + path resolution +
   approval/sandbox policy + output formatting/truncation + store/provenance
   updates + session persistence + error/notice mapping + orchestration.
+
+## Explicitly out of scope (v0.5.0)
+
+The following omp/TS-layer or UX-only capabilities are intentionally **not**
+exported; the host implements or omits them:
+
+- custom `FileSystem` provider / `ShellFilesystem` callback ABI;
+- notebook helpers (`notebookToEditableText` and notebook serialization);
+- EditStore export/import/cross-process persistence;
+- AST wasm dynamic grammar loading / `__ompSetGrammarDir` (only linked
+  grammars: Bash, C, C++, CSS, Diff, Go, HTML, Java, JavaScript, JSON,
+  Markdown, Python, Regex, Rust, TOML, TypeScript, YAML);
+- media/PDF/image helpers (`renderPdfPage`, `rasterizeSvg`, audio/video/image
+  native modules);
+- streaming `EditSession` incremental argument previews
+  (`push`/`set_args_json`/`finish`/preview callbacks);
+- `editDescription` / `editGrammar` prompt strings;
+- `parseCodeStatus`, `extractInlineSloppyRegions`, edit auto-repair/magic
+  workflows;
+- block/summary helpers: `blockRangeAt`, `nodeChainAt`,
+  `enclosingBlockBoundaries`, `warmBlockParse`, `summarizeCode` /
+  `summarizeCodeAsync`;
+- generic diff helpers (`diffLines`, `diffWords`, `diffLineRuns`,
+  `editDiffString`, `editDiffPreview`);
+- Grep/Glob streaming callbacks (`onMatches`/`onMatch`) and memory
+  `has_match`;
+- `isCredentialFileName`, `shellBuiltins`, `shellReservedCommandNames`;
+- `ShellSpeech` / minimizer / `RunTrace` / `ShellVisualization`;
+- `ShellAccess` / `FileChangePrivacy` / shell file-change reporting;
+- `ShellDeadline` pause/resume, one-shot split `executeShellStreams`;
+- `PipeStreams` is exported for run/job pipe taps, but run trace nodes and
+  shell visualization are not.
+
+These are deliberate cuts to keep `omp-ffi` on the Rust engine boundary and
+avoid modifying upstream oh-my-pi crates.
 
 ## Binary size optimization (static linking)
 
@@ -264,6 +300,10 @@ actually saw, so tags and unseen-line guards validate across calls.
      `omp_edit_store_by_hash_text` / `omp_edit_store_seen_lines`
    - `omp_edit_store_invalidate` / `omp_edit_store_relocate` /
      `omp_edit_store_clear` / `omp_edit_store_close`
+   - `omp_edit_inspect(mode, args_json, &inspection, &err)` projects target
+     paths, matcher digests and delete/move intents before execution
+   - `omp_edit_auto_generated_message(absolute_path, display_path)` returns
+     the generated-file guard message or NULL
 
 4. Preview a hashline payload without writing:
 
@@ -378,6 +418,30 @@ Use a persistent shell for any workflow that may start background jobs:
    `omp_shell_job_read_output` (stream `0` is the job's own output). Release
    consumed jobs with `omp_shell_release_job`; cancel with
    `omp_shell_cancel_job`.
+
+Additional engine APIs:
+
+- `omp_shell_analyze_approval(command, dialect, &analysis, &err)` returns the
+  parsed approval analysis (`valid`, control/comment flags, single command,
+  and-chain, restriction segments). `omp_bash_approval_analysis_free` releases
+  it. This is the Rust parser used by omp's Bash approval policy.
+- `omp_shell_repair_heredoc_continuations(script, &fixed, &err)` returns an
+  owned repaired script or NULL when no repair applies.
+- `omp_shell_pids(shell, &pids, &err)` and
+  `omp_shell_held_processes(shell, &held, &err)` expose live children/held
+  external processes (with detached/job metadata).
+- `omp_shell_run_options.commands` points to an `omp_shell_commands` table
+  (`names`, `handler`, `userdata`): the callback runs on a blocking worker
+  thread for one run and receives `omp_shell_command_request` (name, argv,
+  cwd, optional stdin, job-spec pids); it fills borrowed response strings.
+  Host commands are not accepted by `omp_shell_execute`.
+- Pipe taps: create `omp_pipe_streams_new()`, assign it to
+  `omp_shell_run_options.streams`, then after/while the run call
+  `omp_pipe_streams_list`/`scan`, `omp_pipe_streams_read` (raw retained bytes)
+  or `omp_pipe_streams_read_lines`; for tracked jobs use
+  `omp_shell_job_streams(shell, token)` which returns a new `omp_pipe_streams`
+  handle. Free handles with `omp_pipe_streams_free` and each result array with
+  its matching `_free`.
 
 `omp_shell_execute` is one-shot and cannot be used for `wait`. The host owns
 the full wait semantics (global registry across shell/subagent/service/MCP

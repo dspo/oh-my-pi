@@ -2,11 +2,17 @@
 
 use std::{
 	collections::HashMap,
-	ffi::{c_char, c_void},
+	ffi::{CString, c_char, c_void},
 	future::Future,
 	mem, ptr,
 	sync::{Arc, Condvar, Mutex},
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use omp_shell::{
+	ApprovalAndClause, ApprovalDialect, ApprovalSimpleCommand, BashApprovalAnalysis, PipeTaps,
+	SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+	SessionCommands, StreamKind, analyze_approval,
 };
 
 use super::*;
@@ -153,6 +159,11 @@ pub struct OmpShellRunOptions {
 	pub timeout_ms:   u32,
 	pub observe_jobs: u8,
 	pub job_limit:    u32,
+	/// Optional PipeStreams tap target for this run (create with
+	/// omp_pipe_streams_new).
+	pub streams:      *mut OmpPipeStreams,
+	/// Optional host-provided commands for this run.
+	pub commands:     *const OmpShellCommands,
 }
 
 #[repr(C)]
@@ -364,6 +375,8 @@ struct ParsedShellRun {
 	timeout_ms:   Option<u32>,
 	observe_jobs: bool,
 	job_limit:    Option<u32>,
+	pipe_taps:    Option<Arc<PipeTaps>>,
+	commands:     Option<SessionCommands>,
 }
 
 fn parse_shell_run_options(options: *const OmpShellRunOptions) -> Result<ParsedShellRun, FfiError> {
@@ -376,6 +389,12 @@ fn parse_shell_run_options(options: *const OmpShellRunOptions) -> Result<ParsedS
 	let env = parse_env(options.env, options.env_len)?;
 	let timeout_ms = (options.timeout_ms != 0).then_some(options.timeout_ms);
 	let job_limit = (options.job_limit != 0).then_some(options.job_limit);
+	let pipe_taps = if options.streams.is_null() {
+		None
+	} else {
+		Some(unsafe { Arc::clone(&(*options.streams).taps) })
+	};
+	let commands = parse_shell_commands(options.commands)?;
 	Ok(ParsedShellRun {
 		command,
 		cwd,
@@ -383,6 +402,8 @@ fn parse_shell_run_options(options: *const OmpShellRunOptions) -> Result<ParsedS
 		timeout_ms,
 		observe_jobs: options.observe_jobs != 0,
 		job_limit,
+		pipe_taps,
+		commands,
 	})
 }
 
@@ -503,10 +524,10 @@ pub extern "C" fn omp_shell_run(
 				env:          parsed.env,
 				timeout_ms:   parsed.timeout_ms,
 				filesystem:   None,
-				pipe_taps:    None,
+				pipe_taps:    parsed.pipe_taps,
 				trace:        None,
 				speech:       None,
-				commands:     None,
+				commands:     parsed.commands,
 			};
 			let run_future = shell.run(run_options, Some(tx), cancel_token);
 			let outcome = forward_shell_output(run_future, rx, on_chunk, userdata).await;
@@ -537,6 +558,9 @@ pub extern "C" fn omp_shell_execute(
 		write_zeroed(result)?;
 		let shell_options = parse_shell_options(shell_options)?;
 		let parsed = parse_shell_run_options(run_options)?;
+		if parsed.pipe_taps.is_some() || parsed.commands.is_some() {
+			return Err(invalid("streams/commands need omp_shell_run (not omp_shell_execute)"));
+		}
 		let cancel = cancel_state(cancel);
 		let run_result = runtime().block_on(async move {
 			let (tx, rx) = flume::bounded::<String>(64);
@@ -798,4 +822,730 @@ pub extern "C" fn omp_shell_job_read_output(
 		}
 		Ok(())
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Bash approval analysis / heredoc repair
+// ---------------------------------------------------------------------------
+
+/// One parsed simple command from `omp_shell_analyze_approval`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpApprovalSimpleCommand {
+	pub text:                 *mut c_char,
+	pub without_assigns_text: *mut c_char,
+	pub assign_names:         OmpStringList,
+	pub argv:                 OmpStringList,
+	pub glob_word_indices:    OmpU32List,
+	pub expansion_free:       u8,
+	pub strictly_literal:     u8,
+}
+
+/// One clause of an approval `and` chain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpApprovalAndClause {
+	pub text:                   *mut c_char,
+	pub has_simple:             u8,
+	pub simple:                 OmpApprovalSimpleCommand,
+	pub syntactically_stateful: u8,
+	pub stage_commands:         *mut OmpStringList,
+	pub stage_commands_len:     usize,
+	pub restriction_segments:   OmpStringList,
+}
+
+/// Result of `omp_shell_analyze_approval`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpBashApprovalAnalysis {
+	pub valid:                  u8,
+	pub has_control_chars:      u8,
+	pub has_comment:            u8,
+	pub has_single:             u8,
+	pub single:                 OmpApprovalSimpleCommand,
+	pub has_and_chain:          u8,
+	pub and_chain:              *mut OmpApprovalAndClause,
+	pub and_chain_len:          usize,
+	pub restriction_segments:   OmpStringList,
+	pub restriction_incomplete: u8,
+}
+
+fn approval_simple_to_raw(value: ApprovalSimpleCommand) -> OmpApprovalSimpleCommand {
+	OmpApprovalSimpleCommand {
+		text:                 to_c_string(&value.text),
+		without_assigns_text: to_c_string(&value.without_assigns_text),
+		assign_names:         string_list_from_vec(value.assign_names),
+		argv:                 string_list_from_vec(value.argv),
+		glob_word_indices:    u32_list_from_vec(value.glob_word_indices),
+		expansion_free:       u8::from(value.expansion_free),
+		strictly_literal:     u8::from(value.strictly_literal),
+	}
+}
+
+fn empty_approval_simple() -> OmpApprovalSimpleCommand {
+	unsafe { mem::zeroed() }
+}
+
+fn free_approval_simple(value: &mut OmpApprovalSimpleCommand) {
+	free_c_string(value.text);
+	free_c_string(value.without_assigns_text);
+	free_string_list(&mut value.assign_names);
+	free_string_list(&mut value.argv);
+	free_u32_list(&mut value.glob_word_indices);
+}
+
+fn approval_clause_to_raw(value: ApprovalAndClause) -> OmpApprovalAndClause {
+	let (has_simple, simple) = match value.simple {
+		Some(simple) => (1, approval_simple_to_raw(simple)),
+		None => (0, empty_approval_simple()),
+	};
+	let stages: Vec<OmpStringList> = value
+		.stage_commands
+		.into_iter()
+		.map(string_list_from_vec)
+		.collect();
+	let (stage_commands, stage_commands_len) = vec_into_raw(stages);
+	OmpApprovalAndClause {
+		text: to_c_string(&value.text),
+		has_simple,
+		simple,
+		syntactically_stateful: u8::from(value.syntactically_stateful),
+		stage_commands,
+		stage_commands_len,
+		restriction_segments: string_list_from_vec(value.restriction_segments),
+	}
+}
+
+fn free_approval_clause(value: &mut OmpApprovalAndClause) {
+	free_c_string(value.text);
+	if value.has_simple != 0 {
+		free_approval_simple(&mut value.simple);
+	}
+	if !value.stage_commands.is_null() && value.stage_commands_len > 0 {
+		let stages = unsafe {
+			&mut *ptr::slice_from_raw_parts_mut(value.stage_commands, value.stage_commands_len)
+		};
+		for stage in stages {
+			free_string_list(stage);
+		}
+		free_boxed_slice(value.stage_commands, value.stage_commands_len);
+	}
+	free_string_list(&mut value.restriction_segments);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_bash_approval_analysis_free(result: *mut OmpBashApprovalAnalysis) {
+	if result.is_null() {
+		return;
+	}
+	let result = unsafe { &mut *result };
+	if result.has_single != 0 {
+		free_approval_simple(&mut result.single);
+	}
+	if !result.and_chain.is_null() && result.and_chain_len > 0 {
+		let clauses =
+			unsafe { &mut *ptr::slice_from_raw_parts_mut(result.and_chain, result.and_chain_len) };
+		for clause in clauses {
+			free_approval_clause(clause);
+		}
+		free_boxed_slice(result.and_chain, result.and_chain_len);
+	}
+	free_string_list(&mut result.restriction_segments);
+	unsafe { ptr::write(result, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_analyze_approval(
+	command: *const c_char,
+	dialect: *const c_char,
+	result: *mut OmpBashApprovalAnalysis,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		let command = parse_required_cstr(command, "command")?;
+		let dialect = parse_optional_cstr(dialect, "dialect")?;
+		let dialect = match dialect.as_deref().unwrap_or("bash") {
+			"bash" => ApprovalDialect::Bash,
+			"zsh" => ApprovalDialect::Zsh,
+			other => return Err(invalid(format!("unknown approval dialect: {other}"))),
+		};
+		let analysis: BashApprovalAnalysis = analyze_approval(&command, dialect);
+		let (has_single, single) = match analysis.single {
+			Some(single) => (1, approval_simple_to_raw(single)),
+			None => (0, empty_approval_simple()),
+		};
+		let (has_and_chain, and_chain, and_chain_len) = match analysis.and_chain {
+			Some(chain) => {
+				let clauses: Vec<OmpApprovalAndClause> =
+					chain.into_iter().map(approval_clause_to_raw).collect();
+				let (ptr, len) = vec_into_raw(clauses);
+				(1, ptr, len)
+			},
+			None => (0, ptr::null_mut(), 0),
+		};
+		unsafe {
+			ptr::write(result, OmpBashApprovalAnalysis {
+				valid: u8::from(analysis.valid),
+				has_control_chars: u8::from(analysis.has_control_chars),
+				has_comment: u8::from(analysis.has_comment),
+				has_single,
+				single,
+				has_and_chain,
+				and_chain,
+				and_chain_len,
+				restriction_segments: string_list_from_vec(analysis.restriction_segments),
+				restriction_incomplete: u8::from(analysis.restriction_incomplete),
+			});
+		}
+		Ok(())
+	})
+}
+
+/// Repair heredoc continuation syntax. On success `*result` is an owned string
+/// when a repair was made, or NULL when no repair applies; free with
+/// `omp_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_repair_heredoc_continuations(
+	script: *const c_char,
+	result: *mut *mut c_char,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		if result.is_null() {
+			return Err(invalid("result pointer is null"));
+		}
+		unsafe { *result = ptr::null_mut() };
+		let script = parse_required_cstr(script, "script")?;
+		if let Some(fixed) = omp_shell::bash::syntax::repair_heredoc_continuations(script.as_bytes())
+			&& let Ok(text) = String::from_utf8(fixed)
+		{
+			unsafe { *result = to_c_string(&text) };
+		}
+		Ok(())
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Shell process / held process views
+// ---------------------------------------------------------------------------
+
+/// Owned list of signed 32-bit values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpI32List {
+	pub items: *mut i32,
+	pub len:   usize,
+}
+
+/// One process still held by a shell session.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellHeldProcess {
+	pub pid:      i32,
+	pub detached: u8,
+	pub has_job:  u8,
+	pub job:      u64,
+}
+
+/// Owned list of held processes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellHeldProcessList {
+	pub items: *mut OmpShellHeldProcess,
+	pub len:   usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_i32_list_free(list: *mut OmpI32List) {
+	if list.is_null() {
+		return;
+	}
+	let list = unsafe { &mut *list };
+	free_boxed_slice(list.items, list.len);
+	unsafe { ptr::write(list, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_held_process_list_free(list: *mut OmpShellHeldProcessList) {
+	if list.is_null() {
+		return;
+	}
+	let list = unsafe { &mut *list };
+	free_boxed_slice(list.items, list.len);
+	unsafe { ptr::write(list, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_pids(
+	shell: *const OmpShell,
+	result: *mut OmpI32List,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if shell.is_null() {
+			return Err(invalid("shell is null"));
+		}
+		let pids = unsafe { (*shell).inner.pids() };
+		let (items, len) = vec_into_raw(pids);
+		unsafe { ptr::write(result, OmpI32List { items, len }) };
+		Ok(())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_held_processes(
+	shell: *const OmpShell,
+	result: *mut OmpShellHeldProcessList,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if shell.is_null() {
+			return Err(invalid("shell is null"));
+		}
+		let processes: Vec<OmpShellHeldProcess> = unsafe { (*shell).inner.held_processes() }
+			.into_iter()
+			.map(|(pid, detached, job)| OmpShellHeldProcess {
+				pid,
+				detached: u8::from(detached),
+				has_job: u8::from(job.is_some()),
+				job: job.map_or(0, |token| token.0),
+			})
+			.collect();
+		let (items, len) = vec_into_raw(processes);
+		unsafe { ptr::write(result, OmpShellHeldProcessList { items, len }) };
+		Ok(())
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Host-provided commands for one Shell.run
+// ---------------------------------------------------------------------------
+
+/// One job-spec argument resolved to an OS pid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellCommandJob {
+	pub name: *const c_char,
+	pub pid:  u32,
+}
+
+/// Request passed to `omp_shell_command_handler`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellCommandRequest {
+	pub name:      *const c_char,
+	/// NULL-terminated argv entries (not including the command name).
+	pub argv:      *const *const c_char,
+	pub argv_len:  usize,
+	pub cwd:       *const c_char,
+	pub stdin:     *const u8,
+	pub stdin_len: usize,
+	pub jobs:      *const OmpShellCommandJob,
+	pub jobs_len:  usize,
+}
+
+/// Response filled by `omp_shell_command_handler`. Borrowed pointers are
+/// copied before the callback returns; `failed != 0` reports `error`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellCommandResponse {
+	pub stdout:     *const c_char,
+	pub stdout_len: usize,
+	pub stderr:     *const c_char,
+	pub stderr_len: usize,
+	pub exit_code:  i32,
+	pub failed:     u8,
+	pub error:      *const c_char,
+	pub error_len:  usize,
+}
+
+/// Host command handler; runs on a blocking worker thread.
+pub type OmpShellCommandHandler = Option<
+	extern "C" fn(
+		request: *const OmpShellCommandRequest,
+		response: *mut OmpShellCommandResponse,
+		userdata: *mut c_void,
+	),
+>;
+
+/// Host-provided commands installed for one `omp_shell_run`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpShellCommands {
+	pub names:     *const *const c_char,
+	pub names_len: usize,
+	pub handler:   OmpShellCommandHandler,
+	pub userdata:  *mut c_void,
+}
+
+struct CShellCommands {
+	handler: extern "C" fn(*const OmpShellCommandRequest, *mut OmpShellCommandResponse, *mut c_void),
+	userdata: usize,
+}
+
+fn bytes_to_string(ptr: *const c_char, len: usize, what: &str) -> Result<String, String> {
+	if len == 0 {
+		return Ok(String::new());
+	}
+	if ptr.is_null() {
+		return Err(format!("command handler returned null {what} with non-zero length"));
+	}
+	let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+	Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+impl SessionCommandHandler for CShellCommands {
+	fn call(&self, request: SessionCommandRequest) -> SessionCommandFuture {
+		let handler = self.handler;
+		let userdata = self.userdata;
+		Box::pin(async move {
+			tokio::task::spawn_blocking(move || {
+				let SessionCommandRequest { name, argv, cwd, stdin, jobs } = request;
+				let c_name = CString::new(name).map_err(|_| "command name contains NUL".to_owned())?;
+				let c_cwd = CString::new(cwd).map_err(|_| "cwd contains NUL".to_owned())?;
+				let argv_c: Vec<CString> = argv
+					.iter()
+					.map(|arg| CString::new(arg.as_str()).map_err(|_| "argv contains NUL".to_owned()))
+					.collect::<Result<_, _>>()?;
+				let argv_ptrs: Vec<*const c_char> = argv_c.iter().map(|arg| arg.as_ptr()).collect();
+				let job_names: Vec<CString> = jobs
+					.iter()
+					.map(|(name, _)| {
+						CString::new(name.as_str()).map_err(|_| "job name contains NUL".to_owned())
+					})
+					.collect::<Result<_, _>>()?;
+				let jobs_c: Vec<OmpShellCommandJob> = job_names
+					.iter()
+					.zip(jobs.iter())
+					.map(|(name, (_, pid))| OmpShellCommandJob { name: name.as_ptr(), pid: *pid })
+					.collect();
+				let request = OmpShellCommandRequest {
+					name:      c_name.as_ptr(),
+					argv:      if argv_ptrs.is_empty() {
+						ptr::null()
+					} else {
+						argv_ptrs.as_ptr()
+					},
+					argv_len:  argv_ptrs.len(),
+					cwd:       c_cwd.as_ptr(),
+					stdin:     stdin.as_ptr(),
+					stdin_len: stdin.len(),
+					jobs:      if jobs_c.is_empty() {
+						ptr::null()
+					} else {
+						jobs_c.as_ptr()
+					},
+					jobs_len:  jobs_c.len(),
+				};
+				let mut response: OmpShellCommandResponse = unsafe { mem::zeroed() };
+				handler(&request, &mut response, userdata as *mut c_void);
+				if response.failed != 0 {
+					return Err(
+						bytes_to_string(response.error, response.error_len, "error")
+							.unwrap_or_else(|_| "command handler failed".to_owned()),
+					);
+				}
+				let stdout = bytes_to_string(response.stdout, response.stdout_len, "stdout")?;
+				let stderr = bytes_to_string(response.stderr, response.stderr_len, "stderr")?;
+				Ok(SessionCommandResult { stdout, stderr, exit_code: response.exit_code.clamp(0, 255) })
+			})
+			.await
+			.map_err(|err| format!("command handler task failed: {err}"))?
+		})
+	}
+}
+
+fn parse_shell_commands(
+	commands: *const OmpShellCommands,
+) -> Result<Option<SessionCommands>, FfiError> {
+	if commands.is_null() {
+		return Ok(None);
+	}
+	let commands = unsafe { &*commands };
+	let names = parse_string_array(commands.names, commands.names_len, "commands.names")?;
+	let handler = commands
+		.handler
+		.ok_or_else(|| invalid("commands.handler is null"))?;
+	Ok(Some(SessionCommands::new(
+		names,
+		Arc::new(CShellCommands { handler, userdata: commands.userdata as usize }),
+	)))
+}
+
+// ---------------------------------------------------------------------------
+// PipeStreams (run pipe taps / redirected files)
+// ---------------------------------------------------------------------------
+
+/// Taps over one shell run's pipes and redirected files.
+pub struct OmpPipeStreams {
+	taps: Arc<PipeTaps>,
+}
+
+/// One tapped stream of a run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpPipeStreamInfo {
+	pub id:              u32,
+	/// "output", "pipe", or "file".
+	pub kind:            *mut c_char,
+	pub producer:        *mut c_char,
+	pub consumer:        *mut c_char,
+	pub total:           u64,
+	pub open:            u8,
+	pub modified_ms:     i64,
+	pub lines:           u64,
+	pub partial:         u8,
+	pub first_kept_line: u64,
+	pub binary:          u8,
+	pub has_replaced_by: u8,
+	pub replaced_by:     u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpPipeStreamInfoList {
+	pub items: *mut OmpPipeStreamInfo,
+	pub len:   usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpPipeStreamChunk {
+	pub found:    u8,
+	pub start:    u64,
+	pub end:      u64,
+	pub data:     *mut u8,
+	pub data_len: usize,
+	pub open:     u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OmpPipeStreamLines {
+	pub found:           u8,
+	pub id:              u32,
+	pub from:            u64,
+	pub lines:           *mut *mut c_char,
+	pub lines_len:       usize,
+	pub clipped:         *mut u64,
+	pub clipped_len:     usize,
+	pub first_kept_line: u64,
+	pub total:           u64,
+	pub partial:         u8,
+	pub open:            u8,
+	pub binary:          u8,
+}
+
+fn stream_kind_name(kind: StreamKind) -> &'static str {
+	match kind {
+		StreamKind::Output => "output",
+		StreamKind::Pipe => "pipe",
+		StreamKind::File => "file",
+	}
+}
+
+fn pipe_stream_info_to_raw(info: omp_shell::taps::PipeStreamInfo) -> OmpPipeStreamInfo {
+	OmpPipeStreamInfo {
+		id:              info.id,
+		kind:            to_c_string(stream_kind_name(info.kind)),
+		producer:        to_c_string(&info.producer),
+		consumer:        to_c_string(&info.consumer),
+		total:           info.total,
+		open:            u8::from(info.open),
+		modified_ms:     system_time_to_ms(info.modified),
+		lines:           info.lines,
+		partial:         u8::from(info.partial),
+		first_kept_line: info.first_kept_line,
+		binary:          u8::from(info.binary),
+		has_replaced_by: u8::from(info.replaced_by.is_some()),
+		replaced_by:     info.replaced_by.unwrap_or(0),
+	}
+}
+
+fn pipe_info_list_from_vec(infos: Vec<omp_shell::taps::PipeStreamInfo>) -> OmpPipeStreamInfoList {
+	let converted: Vec<OmpPipeStreamInfo> = infos.into_iter().map(pipe_stream_info_to_raw).collect();
+	let (items, len) = vec_into_raw(converted);
+	OmpPipeStreamInfoList { items, len }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_new() -> *mut OmpPipeStreams {
+	Box::into_raw(Box::new(OmpPipeStreams { taps: Arc::new(PipeTaps::new()) }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_free(streams: *mut OmpPipeStreams) {
+	if !streams.is_null() {
+		unsafe { drop(Box::from_raw(streams)) };
+	}
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_stream_info_list_free(list: *mut OmpPipeStreamInfoList) {
+	if list.is_null() {
+		return;
+	}
+	let list = unsafe { &mut *list };
+	if !list.items.is_null() && list.len > 0 {
+		let infos = unsafe { &mut *ptr::slice_from_raw_parts_mut(list.items, list.len) };
+		for info in infos {
+			free_c_string(info.kind);
+			free_c_string(info.producer);
+			free_c_string(info.consumer);
+		}
+		free_boxed_slice(list.items, list.len);
+	}
+	unsafe { ptr::write(list, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_stream_chunk_free(chunk: *mut OmpPipeStreamChunk) {
+	if chunk.is_null() {
+		return;
+	}
+	let chunk = unsafe { &mut *chunk };
+	free_boxed_slice(chunk.data, chunk.data_len);
+	unsafe { ptr::write(chunk, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_stream_lines_free(lines: *mut OmpPipeStreamLines) {
+	if lines.is_null() {
+		return;
+	}
+	let lines = unsafe { &mut *lines };
+	free_c_string_array(lines.lines, lines.lines_len);
+	free_boxed_slice(lines.clipped, lines.clipped_len);
+	unsafe { ptr::write(lines, mem::zeroed()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_list(
+	streams: *const OmpPipeStreams,
+	result: *mut OmpPipeStreamInfoList,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if streams.is_null() {
+			return Err(invalid("streams is null"));
+		}
+		let infos = unsafe { (*streams).taps.list() };
+		unsafe { ptr::write(result, pipe_info_list_from_vec(infos)) };
+		Ok(())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_scan(
+	streams: *const OmpPipeStreams,
+	result: *mut OmpPipeStreamInfoList,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if streams.is_null() {
+			return Err(invalid("streams is null"));
+		}
+		let infos = unsafe { (*streams).taps.scan() };
+		unsafe { ptr::write(result, pipe_info_list_from_vec(infos)) };
+		Ok(())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_read(
+	streams: *const OmpPipeStreams,
+	id: u32,
+	from: u64,
+	has_from: u8,
+	result: *mut OmpPipeStreamChunk,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if streams.is_null() {
+			return Err(invalid("streams is null"));
+		}
+		let Some(read) = (unsafe { (*streams).taps.read(id, (has_from != 0).then_some(from)) })
+		else {
+			return Ok(());
+		};
+		let start = read.start;
+		let end = read.end;
+		let open = u8::from(read.open);
+		let (data, data_len) = vec_into_raw(read.data);
+		unsafe {
+			ptr::write(result, OmpPipeStreamChunk { found: 1, start, end, data, data_len, open });
+		}
+		Ok(())
+	})
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_pipe_streams_read_lines(
+	streams: *const OmpPipeStreams,
+	id: u32,
+	from_line: u64,
+	max_lines: u32,
+	newest: u8,
+	max_line_bytes: u32,
+	result: *mut OmpPipeStreamLines,
+	error: *mut OmpError,
+) -> i32 {
+	status(error, || {
+		write_zeroed(result)?;
+		if streams.is_null() {
+			return Err(invalid("streams is null"));
+		}
+		let Some(lines) = (unsafe {
+			(*streams)
+				.taps
+				.read_lines(id, from_line, max_lines, newest != 0, max_line_bytes)
+		}) else {
+			return Ok(());
+		};
+		let id = lines.id;
+		let from = lines.from;
+		let first_kept_line = lines.first_kept_line;
+		let total = lines.total;
+		let partial = u8::from(lines.partial);
+		let open = u8::from(lines.open);
+		let binary = u8::from(lines.binary);
+		let (lines_ptr, lines_len) = to_c_string_array(lines.lines);
+		let (clipped_ptr, clipped_len) = vec_into_raw(lines.clipped);
+		unsafe {
+			ptr::write(result, OmpPipeStreamLines {
+				found: 1,
+				id,
+				from,
+				lines: lines_ptr,
+				lines_len,
+				clipped: clipped_ptr,
+				clipped_len,
+				first_kept_line,
+				total,
+				partial,
+				open,
+				binary,
+			});
+		}
+		Ok(())
+	})
+}
+
+/// Return a new `OmpPipeStreams` handle over a tracked job's streams; caller
+/// frees it with `omp_pipe_streams_free`. NULL when the job is
+/// unknown/released.
+#[unsafe(no_mangle)]
+pub extern "C" fn omp_shell_job_streams(shell: *mut OmpShell, token: u64) -> *mut OmpPipeStreams {
+	if shell.is_null() {
+		return ptr::null_mut();
+	}
+	unsafe { (*shell).inner.job_streams(job_token(token)) }
+		.map(|taps| Box::into_raw(Box::new(OmpPipeStreams { taps })))
+		.unwrap_or(ptr::null_mut())
 }
