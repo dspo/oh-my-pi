@@ -511,3 +511,109 @@ async fn single_file_url_root_displays_its_decoded_name() {
 		display: "a b.ts".to_string(),
 	}]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_rejects_template_metavariables_the_pattern_never_binds() {
+	let tree = temp_tree(&[("a.cpp", "int f() { out.emplace_back(\"a\"); return 0; }\n")]);
+	let rules = rules(&[("out.emplace_back(\"a\")", "$V.emplace_back($ARG)")]);
+	let spec = rewrite_spec(&rules, None, mode(true));
+	let err = rewrite_tree(&tree, &spec, Some("*.cpp"))
+		.await
+		.expect_err("unbound template names must be rejected");
+	let message = err.to_string();
+	assert!(message.contains("$V, $ARG"), "{message}");
+	assert!(message.contains("never captures"), "{message}");
+	assert!(message.contains("captured: none"), "{message}");
+	assert_eq!(
+		fs::read_to_string(tree.root.join("a.cpp")).unwrap(),
+		"int f() { out.emplace_back(\"a\"); return 0; }\n",
+		"a rejected template writes nothing"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_applies_bound_template_metavariables() {
+	let tree = temp_tree(&[("a.cpp", "int f(int a, int b) { return a + b; }\n")]);
+	let rules = rules(&[("return $A + $B;", "return $B + $A; // $total")]);
+	let spec = rewrite_spec(&rules, None, mode(true));
+	let edited = rewrite_tree(&tree, &spec, Some("*.cpp"))
+		.await
+		.expect("bound names and lowercase dollars are accepted");
+	assert_eq!(edited.files[0].changes[0].after, "return b + a; // $total");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_source_rejects_unbound_template_metavariables() {
+	let rules = rules(&[("oldApi($$$ARGS)", "newApi($$$ARGS, $EXTRA)")]);
+	let spec = rewrite_spec(&rules, None, mode(true));
+	let cancel = CancellationToken::new();
+	let err = rewrite_source("oldApi(1, 2)\n", SupportLang::Cpp, &spec, &cancel)
+		.expect_err("unbound names are rejected for in-memory sources too");
+	assert!(err.to_string().contains("$EXTRA"), "{err}");
+}
+
+const CPP_HEADER: &str =
+	"class Greeter {\npublic:\n  int add(int a, int b) { return a + b; }\n};\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rewrite_falls_back_to_cpp_for_a_cpp_header_named_h() {
+	let tree = temp_tree(&[("greeter.h", CPP_HEADER)]);
+	let rules = rules(&[("return $A + $B;", "return $B + $A;")]);
+	let spec = rewrite_spec(&rules, None, mode(true));
+	let edited = rewrite_tree(&tree, &spec, None)
+		.await
+		.expect("the C++ header should rewrite");
+	assert_eq!(edited.files.len(), 1);
+	assert_eq!(edited.files[0].changes[0].after, "return b + a;");
+	assert!(
+		edited
+			.report
+			.warnings
+			.iter()
+			.any(|warning| warning.contains("parsed as cpp")),
+		"{:?}",
+		edited.report.warnings
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_language_pins_a_c_header_to_c() {
+	let tree = temp_tree(&[("greeter.h", CPP_HEADER)]);
+	let rules = rules(&[("return $A + $B;", "return $B + $A;")]);
+	let spec = rewrite_spec(&rules, Some("c"), mode(true));
+	let edited = rewrite_tree(&tree, &spec, None)
+		.await
+		.expect("an explicit language keeps the file, as a skipped parse");
+	assert!(edited.files.is_empty(), "explicit lang=c disables the C++ fallback");
+	assert_eq!(
+		edited.report.warnings,
+		["greeter.h: parse error (syntax tree contains error nodes)"]
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn find_falls_back_to_cpp_for_a_cpp_header_named_h() {
+	let tree = temp_tree(&[("greeter.h", CPP_HEADER), ("plain.h", "int add(int a, int b);\n")]);
+	let fs = Fs::native();
+	let patterns = ["return $A + $B;".to_string()];
+	let query = Query {
+		patterns:   &patterns,
+		lang:       None,
+		selector:   None,
+		strictness: MatchStrictness::Smart,
+		captures:   true,
+	};
+	let found = candidates(&fs, &tree.root, None, None).await;
+	let mut finder = find(&fs, found, &query);
+	let mut files = Vec::new();
+	while let Some(file) = finder.next().await {
+		files.push(file.expect("search should succeed"));
+	}
+	let shown: Vec<_> = files.iter().map(|file| file.display.as_str()).collect();
+	assert_eq!(shown, ["greeter.h"], "{:?}", finder.report().warnings);
+	let matched = &files[0].matches[0];
+	assert_eq!(matched.text, "return a + b;");
+	let captures = matched.captures.as_ref().expect("captures requested");
+	assert_eq!(captures.single["A"].text.as_str(), "a");
+	assert_eq!(captures.single["B"].text.as_str(), "b");
+}

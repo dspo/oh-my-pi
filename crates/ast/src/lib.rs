@@ -1,6 +1,7 @@
 pub mod block;
 pub mod debug;
 pub mod language;
+pub mod metavar;
 pub mod ops;
 pub mod outline;
 pub mod parse_cache;
