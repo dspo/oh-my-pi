@@ -782,6 +782,11 @@ pub async fn rewrite(
 
 	let mut rules = Vec::with_capacity(rewrite.rules.len());
 	for (pattern, template) in rewrite.rules {
+		// An unbound `$NAME` in a template renders to empty text, so a mistyped
+		// template would stage a destructive rewrite that reports success.
+		if let Some(issue) = crate::metavar::template_mismatch(pattern, template) {
+			return Err(Error::Invalid(format!("{pattern} -> {template}: {issue}")));
+		}
 		let by_lang =
 			compile_for(pattern, &prepared.languages, rewrite.selector, &rewrite.strictness, warnings);
 		// A pattern that parses in no discovered language is a genuine pattern
@@ -928,34 +933,44 @@ impl RewriteJob {
 	/// Reads, parses, and stages one file.
 	async fn run(&self, resolved: Resolved) -> Result<Rewritten, Error> {
 		check(&self.halt)?;
-		let Resolved { candidate, language } = resolved;
+		let Resolved { candidate, language, fallback } = resolved;
 		let mut warnings = Vec::new();
-		let step = self.step(&candidate, language, &mut warnings).await?;
+		let step = self
+			.step(&candidate, language, fallback, &mut warnings)
+			.await?;
 		Ok(Rewritten { candidate, warnings, step })
+	}
+
+	fn runnable(
+		&self,
+		language: SupportLang,
+		display: &str,
+		warnings: &mut Vec<String>,
+	) -> Vec<(&str, &Pattern)> {
+		runnable_for(
+			self
+				.rules
+				.iter()
+				.map(|rule| (rule.template.as_str(), rule.pattern.as_str(), &rule.by_lang)),
+			language,
+			display,
+			warnings,
+		)
 	}
 
 	async fn step(
 		&self,
 		candidate: &Candidate,
 		language: Result<SupportLang, String>,
+		fallback: Option<SupportLang>,
 		warnings: &mut Vec<String>,
 	) -> Result<Step, Error> {
 		let language = match language {
 			Ok(language) => language,
 			Err(error) => return Ok(Step::Skip(format!("{}: {error}", candidate.display))),
 		};
-		let key = language.canonical_name();
-		let mut runnable = Vec::new();
-		for rule in self.rules.iter() {
-			check(&self.halt)?;
-			match rule.by_lang.get(key) {
-				Some(Ok(pattern)) => runnable.push((rule.template.as_str(), pattern)),
-				Some(Err(error)) => {
-					warnings.push(format!("{}: {}: {error}", rule.pattern, candidate.display));
-				},
-				None => {},
-			}
-		}
+		check(&self.halt)?;
+		let mut runnable = self.runnable(language, &candidate.display, warnings);
 		if runnable.is_empty() {
 			return Ok(Step::Unchanged);
 		}
@@ -963,7 +978,28 @@ impl RewriteJob {
 			Ok(source) => source,
 			Err(err) => return Ok(Step::Skip(format!("{}: {err}", candidate.display))),
 		};
-		let ast = language.ast_grep(&source);
+		let mut language = language;
+		let mut ast = language.ast_grep(&source);
+		if has_parse_error(&ast) {
+			// `.h` parses as C by inference; a C++ header that parses cleanly as
+			// C++ is rewritten as C++ instead of skipped.
+			if let Some(cpp) = fallback {
+				let retry = cpp.ast_grep(&source);
+				let mut ignored = Vec::new();
+				let retry_runnable = self.runnable(cpp, &candidate.display, &mut ignored);
+				if !has_parse_error(&retry) && !retry_runnable.is_empty() {
+					language = cpp;
+					ast = retry;
+					runnable = retry_runnable;
+					warnings.push(format!(
+						"{}: parsed as {} (the {} fallback parses cleanly)",
+						candidate.display,
+						language.canonical_name(),
+						cpp.canonical_name()
+					));
+				}
+			}
+		}
 		if has_parse_error(&ast) {
 			let issue =
 				format!("{}: parse error (syntax tree contains error nodes)", candidate.display);
@@ -1022,6 +1058,9 @@ pub fn rewrite_source(
 	let mut rules = Vec::with_capacity(rewrite.rules.len());
 	for (pattern, template) in rewrite.rules {
 		check(cancel)?;
+		if let Some(issue) = crate::metavar::template_mismatch(pattern, template) {
+			return Err(Error::Invalid(format!("{pattern} -> {template}: {issue}")));
+		}
 		match ops::compile_pattern(pattern, rewrite.selector, &rewrite.strictness, language) {
 			Ok(compiled) => {
 				warnings.extend(error_node_warning(pattern, &compiled, language));
@@ -1064,6 +1103,18 @@ pub fn rewrite_source(
 struct Resolved {
 	candidate: Candidate,
 	language:  Result<SupportLang, String>,
+	/// Language to retry with when `language` parses the file with error nodes:
+	/// `.h` is inferred as C (`language::from_extension`) yet is just as often a
+	/// C++ header. `None` when the caller pinned `lang`, or the fallback grammar
+	/// is not installed.
+	fallback:  Option<SupportLang>,
+}
+
+/// `.h` is the one extension inferred as C that is as often C++. `.H` is
+/// already inferred as C++ (GCC's convention), so only the lowercase spelling
+/// takes a fallback.
+fn is_ambiguous_c_header(path: &Path) -> bool {
+	path.extension().and_then(|ext| ext.to_str()) == Some("h")
 }
 
 /// Candidates with their languages, the distinct languages to compile
@@ -1095,12 +1146,64 @@ fn resolve(candidates: Vec<Candidate>, lang: Option<&str>) -> Prepared {
 				languages
 					.entry(language.canonical_name())
 					.or_insert(language);
-				files.push(Resolved { candidate, language: Ok(language) });
+				// A `.h` inferred as C may be a C++ header: keep C++ as a
+				// fallback, and compile every pattern for it too so the retry
+				// has something to run. An explicit `lang` pins the language.
+				let mut fallback = None;
+				if lang.is_none()
+					&& language == SupportLang::C
+					&& is_ambiguous_c_header(&candidate.path)
+				{
+					let cpp = SupportLang::Cpp;
+					let available = *installed.entry(cpp).or_insert_with(|| {
+						cpp.wasm_grammar()
+							.is_none_or(|grammar| grammar.is_installed())
+					});
+					if available {
+						languages.entry(cpp.canonical_name()).or_insert(cpp);
+						fallback = Some(cpp);
+					}
+				}
+				files.push(Resolved { candidate, language: Ok(language), fallback });
 			},
-			Err(err) => files.push(Resolved { candidate, language: Err(err.to_string()) }),
+			Err(err) => {
+				files.push(Resolved { candidate, language: Err(err.to_string()), fallback: None });
+			},
 		}
 	}
 	Prepared { files, languages, missing_grammars }
+}
+
+/// The patterns compiled for `language`, in rule order, tagged with each rule's
+/// template (or `()` for a search); compile errors in that language become
+/// warnings. Shared by search and rewrite so the C++ fallback can derive its
+/// own runnable set.
+fn runnable_for<'a, T>(
+	rules: impl Iterator<Item = (T, &'a str, &'a BTreeMap<&'static str, Result<Pattern, String>>)>,
+	language: SupportLang,
+	display: &str,
+	warnings: &mut Vec<String>,
+) -> Vec<(T, &'a Pattern)> {
+	let key = language.canonical_name();
+	let mut runnable = Vec::new();
+	for (tag, pattern, by_lang) in rules {
+		match by_lang.get(key) {
+			Some(Ok(compiled)) => runnable.push((tag, compiled)),
+			Some(Err(error)) => warnings.push(format!("{pattern}: {display}: {error}")),
+			None => {},
+		}
+	}
+	runnable
+}
+
+/// Search patterns as [`runnable_for`] input (no template to tag).
+fn search_rules(
+	compiled: &[CompiledPattern],
+) -> Vec<((), &str, &BTreeMap<&'static str, Result<Pattern, String>>)> {
+	compiled
+		.iter()
+		.map(|pattern| ((), pattern.pattern.as_str(), &pattern.by_lang))
+		.collect()
 }
 
 /// `pattern` compiled for every language (by canonical name), or why it does
@@ -1178,7 +1281,7 @@ where
 	J: Fn(&Ast, &[&Pattern], &HaltFlag) -> Result<T, Error> + Send + Sync + 'static,
 {
 	check(&halt)?;
-	let Resolved { candidate, language } = resolved;
+	let Resolved { candidate, language, fallback } = resolved;
 	let mut warnings = Vec::new();
 	let language = match language {
 		Ok(language) => language,
@@ -1198,25 +1301,47 @@ where
 			return Ok(Scanned { candidate, warnings, parsed: None });
 		},
 	};
-	let key = language.canonical_name();
-	let mut runnable = Vec::new();
-	for pattern in compiled.iter() {
-		match pattern.by_lang.get(key) {
-			Some(Ok(compiled)) => runnable.push(compiled),
-			Some(Err(error)) => {
-				warnings.push(format!("{}: {}: {error}", pattern.pattern, candidate.display));
-			},
-			None => {},
-		}
-	}
+	let mut runnable = runnable_for(
+		search_rules(&compiled).into_iter(),
+		language,
+		&candidate.display,
+		&mut warnings,
+	);
 	if runnable.is_empty() {
 		return Ok(Scanned { candidate, warnings, parsed: None });
 	}
-	let ast = language.ast_grep(&source);
+	let mut language = language;
+	let mut ast = language.ast_grep(&source);
+	if has_parse_error(&ast) {
+		// `.h` parses as C by inference; a C++ header that parses cleanly as
+		// C++ is searched as C++ instead of reporting only a parse error.
+		if let Some(cpp) = fallback {
+			let retry = cpp.ast_grep(&source);
+			let mut ignored = Vec::new();
+			let retry_runnable = runnable_for(
+				search_rules(&compiled).into_iter(),
+				cpp,
+				&candidate.display,
+				&mut ignored,
+			);
+			if !has_parse_error(&retry) && !retry_runnable.is_empty() {
+				language = cpp;
+				ast = retry;
+				runnable = retry_runnable;
+				warnings.push(format!(
+					"{}: parsed as {} (the {} fallback parses cleanly)",
+					candidate.display,
+					language.canonical_name(),
+					cpp.canonical_name()
+				));
+			}
+		}
+	}
 	if has_parse_error(&ast) {
 		warnings
 			.push(format!("{}: parse error (syntax tree contains error nodes)", candidate.display));
 	}
+	let runnable: Vec<&Pattern> = runnable.iter().map(|(_, pattern)| *pattern).collect();
 	let found = job(&ast, &runnable, &halt)?;
 	Ok(Scanned { candidate, warnings, parsed: Some((language, source, found)) })
 }

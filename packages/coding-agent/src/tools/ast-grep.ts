@@ -40,7 +40,7 @@ const astGrepSchema = type({
 	"path?": type("string").describe(
 		'file, directory, glob, or internal URL to search; pass several as a semicolon-delimited list ("src; tests"). Omitted -> searches the workspace root (".")',
 	),
-	"lang?": type("string").describe("language override, e.g. cpp for ambiguous .h files"),
+	"lang?": type("string").describe("language override, e.g. cpp for ambiguous .h files (an ambiguous .h already retries as C++ when the C parse has errors)"),
 	"skip?": type("number").describe("matches to skip"),
 });
 
