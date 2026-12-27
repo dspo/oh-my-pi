@@ -97,7 +97,7 @@ stdout/stderr for persistent runs, no task/MCP orchestration).
 | Hashline edit | helper APIs (`omp_hashline_file_hash`, header/numbered-lines formatting, prefix stripping/splitting, truncation notice, op counting); in-memory `omp_edit_store` (snapshot/tag/seen-lines/history/relocate/clear); `omp_hashline_preview` and `omp_hashline_apply` over hashline payloads with per-file diff/outcome, unique-suffix recovery, atomic writes, and `block_auto_generated`/`plan_*` policy knobs |
 | Grep | compiled pi regex engine (literal fallback), in-memory buffer search, native filesystem search with glob/type/exclude/recursive/hidden/gitignore/follow-links/mode/context/caps; flat results + counts |
 | Glob | native filesystem glob walk with pi glob dialect, type/recursive/hidden/gitignore/cache/mtime/node_modules/exclude/limit options |
-| AST | path-based `omp_ast_grep`, `omp_ast_edit` (dry-run or write), in-memory `omp_ast_match_source`; linked grammars, selector/strictness/meta/limits, parse errors + `missing_grammars` |
+| AST | path-based `omp_ast_grep`, `omp_ast_edit` (dry-run or write), in-memory `omp_ast_match_source`; linked grammars, selector/strictness/meta/limits, parse errors + `missing_grammars`; a rewrite template naming a `$NAME` its pattern never binds is rejected (`Error::Invalid`, not silent empty text); a `.h` inferred as C retries as C++ when the C parse has error nodes and the C++ parse is clean (an explicit `lang` pins the language) |
 | Shell | persistent embedded Bash session (`new`/`run`/`execute`/`abort`/`fork`/`adopt`), cwd/env/session_env/snapshot_path (startup script), timeout/cancel, merged output chunk callback, in-process `omp-builtins` (`rg`/`grep`/`fd`/`find`/`sed`/`awk`/`jq`/...); shell background-job subset (observe_jobs, job listener, get_exit/wait/read_output/watch_output/cancel/release, live count); `omp_shell_analyze_approval`; `omp_shell_repair_heredoc_continuations`; `omp_shell_pids` / `omp_shell_held_processes`; per-run host commands (`omp_shell_commands`); PipeStreams taps (`omp_pipe_streams_*`, `omp_shell_run_options.streams`, `omp_shell_job_streams`) |
 | PTY | `omp_pty_new/start/free`, raw-byte event callback (`STARTED`/`OUTPUT`/`EXIT`), raw `omp_pty_write`, `omp_pty_resize`, `omp_pty_terminate`/`kill`, `omp_pty_pid`/`is_running`, non-blocking `omp_pty_get_exit`, `omp_pty_wait` (timeout/cancel), `omp_pty_awaits_input`; Unix PTY + session/controlling tty, Windows ConPTY + Job Object; linked in the `shell` feature variants |
 | Edit helpers | `omp_edit_inspect` (payload paths/digests/file intents) and `omp_edit_auto_generated_message` in addition to the hashline helpers/store/preview/apply |
@@ -137,7 +137,7 @@ The host must reimplement the following tool semantics when replacing omp:
   approval/sandbox policy + output formatting/truncation + store/provenance
   updates + session persistence + error/notice mapping + orchestration.
 
-## Explicitly out of scope (v0.6.0)
+## Explicitly out of scope (v0.6.1)
 
 The following omp/TS-layer or UX-only capabilities are intentionally **not**
 exported; the host implements or omits them:
